@@ -1,6 +1,6 @@
 # Step 3 design note: targeted jobs, work classes, ingestion receipts and `core run`
 
-**Status:** draft for owner approval. No code until approved.
+**Status:** approved by the owner on 2026-11-30, including all §11 proposals. Implemented on `feature/job-model`. §13 lists where the implementation deviates from this text.
 **Implements:** ARCHITECTURE.md v0.3 §9.2, §9.3 (consumer side), §9.5, §9.6, §10.1.
 **Base:** `main` @ `13c994f` (steps 0–2 merged).
 
@@ -343,3 +343,34 @@ All of this runs in the Ubuntu container and in CI.
 5. Targeted jobs, fingerprint revalidation, coalescing.
 6. The scheduler and `vulnmon-core run`, plus `enqueue-reconcile`.
 7. The CLI rewiring (`ingest-*` → spool) and the docs (`DEVELOPMENT.md`, `README.md` status).
+
+## 13. Implementation notes and deviations (2026-11-30)
+
+**Owner decisions on §11:** all four proposals were accepted as written.
+- Generation jobs are `normal`.
+- Late revisions get a `superseded` receipt, are acknowledged and raise an alert.
+- `correlate` is removed.
+- The default numbers are used.
+
+**Changes found necessary during implementation:**
+
+1. **Stale items: the job re-reads them instead of dropping them** (replaces the drop rule in §5.3). A commit writes items in cursor order up to the first item whose fingerprint changed. It then stops and leaves the cursor just before that item, so the same job re-reads it against current inputs.
+   - **Why:** coalescing (§5.4) can merge a new input into a job whose first batch is already being evaluated with `cursor = 0`. Under the drop rule, that batch's commit would skip the new input permanently.
+   - **Result:** the invariant no longer depends on another job covering the item.
+   - **Testing:** a randomized interleaving test checks it in CI with 12 seeds, and it was stress-checked with 300 more.
+2. **Uniqueness of decisions and outbox events.**
+   - A job can assess one finding more than once: when a newer generation of the same scope activates mid-job, its observations lie beyond the cursor. The randomized test found this.
+   - So `decisions` is unique on `(finding_id, job_id, observation_id)`, and `outbox` gains `decision_id` and is unique on `(decision_id, event_type)`.
+   - Reads use the finding's latest decision.
+3. **Changing an advisory's package is rejected**, like changing its vulnerability ID already was. Without the finding lifecycle (§10), a job for the old package could not withdraw findings, so the input is refused explicitly rather than handled silently.
+4. **Alerts table and failed jobs.** `intake_alerts` became `alerts(category: intake | job)`. Jobs gain a `failed` status: after 5 failed evaluations the job stops and raises an alert, instead of retrying forever.
+5. **Spool kinds are fixed per spool, not configurable:**
+   - `intelligence` takes `advisory.revision`;
+   - `inventory` takes `inventory.snapshot`.
+
+   `core.toml` sets `path`, `producers`, optional `owner_uids` and `max_message_bytes`. Relative paths resolve against the config file's directory.
+6. **`decisions` gets no `generation_id` column.** The `fingerprint` JSON already records the generation and the advisory-head IDs.
+7. **Migration 0002 also queues a reconcile job for existing findings** (§8.2). Legacy decisions have no fingerprint, so they would otherwise stay stale until the next daily reconcile.
+8. **The max wait is measured from the later of two times:** when the oldest item arrived, or when the class was last served in this run. Measuring only from arrival would let one long-overdue reconcile job take every step.
+9. **Lock contention stops the run.** A `LockTimeout` ends the run with `stop: lock_busy`, because another core invocation is already draining. The next timer run retries.
+10. **A short final batch completes the job in the same commit.** No extra empty step is needed.

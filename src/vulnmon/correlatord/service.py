@@ -1,42 +1,57 @@
-"""Application facade: CLI and future IPC use these typed domain operations."""
-from vulnmon import inventoryd, inteld
+"""Application facade: work classification and bounded correlation steps."""
 from . import policy
+from .config import CoreConfig
 from .matchers import reconcile
 from .persistence.interface import Persistence, StaleBatch
 
 
 class Core:
-    def __init__(self, store: Persistence):
+    def __init__(self, store: Persistence, config: CoreConfig | None = None):
         self.store = store
+        self.config = config or CoreConfig()
 
-    def ingest_inventory(self, snapshot):
-        return self.store.ingest_inventory(inventoryd.validate(snapshot))
+    # -- trusted classification (design note §6.1) --------------------------
 
-    def ingest_advisory(self, advisory):
-        return self.store.ingest_advisory(inteld.validate(advisory))
+    def classify_advisory(self, advisory):
+        if (advisory["source"] in self.config.urgent_sources
+                or (advisory["ecosystem"], advisory["package"]) in self.config.crown_jewels):
+            return "urgent"
+        return "normal"
 
-    def correlate(self, batch_size=100, max_batches=1):
-        if not 1 <= batch_size <= 500 or not 1 <= max_batches <= 1000:
-            raise ValueError("batch size or batch count outside supported limits")
-        evaluated = stale = 0
+    def classify_generation(self, snapshot):
+        # Owner decision 2026-11-30: generation jobs stay normal, even with crown jewels.
+        return "normal"
+
+    # -- correlation -------------------------------------------------------
+
+    def correlate_step(self, job_id, batch_size=100):
+        """One read -> evaluate (no lock held) -> revision-checked commit cycle."""
+        if not 1 <= batch_size <= 500:
+            raise ValueError("batch size outside supported limits")
+        batch = self.store.next_job_batch(job_id, batch_size)
+        if batch is None:
+            return {"evaluated": 0, "written": 0, "stale_items": 0, "stale_batches": 0,
+                    "done": True}
+        token, candidates = batch
+        for item in candidates:
+            match = reconcile(item["component"], item["advisories"])
+            item.update(applicability=match.applicability.value, reason=match.reason,
+                        priority=policy.priority(item["component"], match, item["advisories"]),
+                        policy_version=policy.VERSION)
+        try:
+            result = self.store.commit_job_batch(token, candidates)
+        except StaleBatch:
+            return {"evaluated": len(candidates), "written": 0, "stale_items": 0,
+                    "stale_batches": 1, "done": False}
+        return {"evaluated": len(candidates), "stale_batches": 0, **result}
+
+    def drain_job(self, job_id, batch_size=100, max_batches=1000):
+        """Test/dev helper: run one job to completion."""
+        total = {"evaluated": 0, "written": 0, "stale_items": 0, "stale_batches": 0}
         for _ in range(max_batches):
-            # Read and commit are separate lock units; evaluation (dpkg subprocesses)
-            # runs with no lock or connection held.
-            batch = self.store.next_batch(batch_size)
-            if batch is None:
+            step = self.correlate_step(job_id, batch_size)
+            for key in total:
+                total[key] += step.get(key, 0)
+            if step["done"]:
                 break
-            token, candidates = batch
-            for item in candidates:
-                match = reconcile(item["component"], item["advisories"])
-                item.update(applicability=match.applicability.value, reason=match.reason,
-                            priority=policy.priority(item["component"], match, item["advisories"]),
-                            policy_version=policy.VERSION)
-            try:
-                self.store.commit_batch(token, candidates)
-            except StaleBatch:
-                stale += 1  # discarded; the pending job is re-read on the next iteration
-                continue
-            evaluated += len(candidates)
-            if not candidates:
-                break
-        return {"evaluated": evaluated, "stale_batches": stale, "status": self.store.status()}
+        return total

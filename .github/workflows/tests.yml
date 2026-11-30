@@ -33,9 +33,16 @@ jobs:
           set -euo pipefail
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
-          python3 -m vulnmon.cli --db "$tmp/state.db" init
-          python3 -m vulnmon.cli --db "$tmp/state.db" ingest-inventory tests/fixtures/inventory.json
-          python3 -m vulnmon.cli --db "$tmp/state.db" ingest-advisory tests/fixtures/advisory.json
-          python3 -m vulnmon.cli --db "$tmp/state.db" correlate --max-batches 10
-          python3 -m vulnmon.cli --db "$tmp/state.db" findings
-          python3 -m vulnmon.cli --db "$tmp/state.db" events
+          printf '%s\n' \
+            '[spools.intelligence]' 'path = "spool/intelligence"' 'producers = ["vulnctl-dev"]' \
+            '[spools.inventory]' 'path = "spool/inventory"' 'producers = ["vulnctl-dev"]' \
+            '[urgency]' 'urgent_sources = ["ubuntu-fixture"]' > "$tmp/core.toml"
+          vulnctl() { python3 -m vulnmon.cli --db "$tmp/state.db" --config "$tmp/core.toml" "$@"; }
+          vulnctl init
+          vulnctl ingest-inventory tests/fixtures/inventory.json
+          vulnctl ingest-advisory tests/fixtures/advisory.json
+          python3 -m vulnmon.correlatord.cli --db "$tmp/state.db" --config "$tmp/core.toml" run
+          vulnctl findings | tee "$tmp/findings.json"
+          grep -q '"applicability": "affected"' "$tmp/findings.json"
+          vulnctl events
+          vulnctl status

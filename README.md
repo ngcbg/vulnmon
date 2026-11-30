@@ -8,7 +8,7 @@ Vulnmon is a Python-first project for continuously correlating an organization's
 
 ## Project status
 
-**Architecture v0.3 — revised draft for human engineering, security and operational approval.** An offline fixture-driven core prototype exists against architecture v0.2. The implementation has not yet been reconciled with v0.3; live monitoring, paging and operational acceptance are not implemented or established.
+**Architecture v0.3 — revised draft for human engineering, security and operational approval.** An offline fixture-driven core prototype exists and is being reconciled with v0.3 step by step: the spool protocol, per-unit writer lock, migrations, targeted correlation jobs, urgent/normal/bulk scheduling and spool intake with ingestion receipts are implemented; live monitoring, paging and operational acceptance are not implemented or established.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the proposed architecture, revision history, permanent correctness guarantees, release boundaries, threat model, review traceability and approval gates. See [DEVELOPMENT.md](DEVELOPMENT.md) for the existing prototype and its limitations.
 
@@ -72,7 +72,7 @@ Vulnmon is not an autonomous patching, endpoint detection or incident investigat
 
 ## Developer quick start
 
-See [DEVELOPMENT.md](DEVELOPMENT.md) for the existing fixture-based prototype and its test commands. These instructions describe the v0.2 implementation, not the planned v0.3 runtime.
+See [DEVELOPMENT.md](DEVELOPMENT.md) for the existing fixture-based prototype and its test commands. The prototype implements part of the v0.3 runtime; delivery, report snapshots and live sources are not implemented yet.
 
 ## Implementation direction
 

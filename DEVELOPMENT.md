@@ -1,6 +1,6 @@
 # Development baseline — first vertical slice
 
-Implementation baseline: [architecture v0.2](https://github.com/ngcbg/vulnmon/blob/41aa16d0aa3b54e92bbcb985f772424c30bfb3bf/ARCHITECTURE.md). The current [architecture v0.3](ARCHITECTURE.md) is a proposed revision; this prototype has not yet been reconciled with its requirements. This is an offline fixture prototype, not a monitoring service or a release. No real alerts, network access, LLM calls or production inventory collection occur.
+Implementation baseline: [architecture v0.2](https://github.com/ngcbg/vulnmon/blob/41aa16d0aa3b54e92bbcb985f772424c30bfb3bf/ARCHITECTURE.md). The current [architecture v0.3](ARCHITECTURE.md) is a proposed revision; this prototype has not yet been reconciled with its requirements. Reconciliation with v0.3 is in progress: steps 0–3 (spool protocol, per-unit lock and migrations, targeted jobs with work classes and spool intake) are implemented; see [docs/design/step3-job-model.md](docs/design/step3-job-model.md). This is an offline fixture prototype, not a monitoring service or a release. No real alerts, network access, LLM calls or production inventory collection occur.
 
 ## Run from a checkout
 
@@ -8,15 +8,29 @@ Requirements: Ubuntu/Linux, Python 3.11+, dpkg. The implementation has no third-
 
 ```sh
 export PYTHONPATH=src
-db=$(mktemp -d)/state.db
-python3 -m vulnmon.cli --db "$db" init
-python3 -m vulnmon.cli --db "$db" ingest-inventory tests/fixtures/inventory.json
-python3 -m vulnmon.cli --db "$db" ingest-advisory tests/fixtures/advisory.json
-python3 -m vulnmon.cli --db "$db" correlate --max-batches 10
-python3 -m vulnmon.cli --db "$db" findings
-python3 -m vulnmon.cli --db "$db" events
+dir=$(mktemp -d)
+cat > "$dir/core.toml" <<'TOML'
+[spools.intelligence]
+path = "spool/intelligence"
+producers = ["vulnctl-dev"]
+[spools.inventory]
+path = "spool/inventory"
+producers = ["vulnctl-dev"]
+[urgency]
+urgent_sources = ["ubuntu-fixture"]
+TOML
+v() { python3 -m vulnmon.cli --db "$dir/state.db" --config "$dir/core.toml" "$@"; }
+v init                                              # migrate + create spools
+v ingest-inventory tests/fixtures/inventory.json    # publishes into the inventory spool
+v ingest-advisory tests/fixtures/advisory.json      # publishes into the intelligence spool
+v run                                               # = vulnmon-core run: intake + jobs
+v findings
+v events
+v status
 python3 -m unittest discover -s tests -v
 ```
+
+`ingest-*` only publish into the spools (producer `vulnctl-dev`, message ID derived from the payload hash, so a repeat is idempotent). The core consumes them in `run`, the single ingestion path. `vulnmon-core --db … --config … run|enqueue-reconcile` is the scheduled entry point; [config/core.example.toml](config/core.example.toml) documents every setting.
 
 ### Ubuntu test container
 
@@ -34,8 +48,8 @@ The synthetic fixture describes an affected fictional Ubuntu package with a prov
 | Requirement | First slice | Deferred |
 |---|---|---|
 | DB-01 | Exclusive advisory lock held for one bounded unit of work (fresh connection per unit, bounded lock wait) | Core UID and command spool; reads move to exported snapshots |
-| DB-02 | 500-row staging batches and correlation batches each in their own lock unit; evaluation runs with no lock held; stale batches discarded via epoch + job cursor check | Priority scheduler, urgent admission, fairness/backpressure and latency instrumentation |
-| DB-03 | Snapshot generations, atomic activation + durable job, revision checks (activation refused if a newer revision activated during staging), interrupted staging retry | Delta protocol, authoritative coverage validation, incremental jobs and new-exposure assessment while staging |
+| DB-02 | Urgent/normal/bulk classes from trusted `core.toml` only; one scheduler (`run`) re-selects work before every step with an 8:1 / 4:1 service ratio and max wait (300 s normal, 1800 s bulk); execution budget; staging and correlation batches each one lock unit; evaluation with no lock held | Latency instrumentation, backpressure on spool admission, urgent look-ahead classification |
+| DB-03 | Snapshot generations staged resumably (`staged_through`) from the spool; atomic activation + receipt + generation job; activation refused (`superseded`) if a newer revision won; targeted advisory/generation jobs plus resumable daily `reconcile`; per-item dependency fingerprints (generation, advisory heads) revalidated at commit | Delta protocol, authoritative coverage validation, new-exposure assessment while staging, finding lifecycle for removed components |
 | DB-04 | WAL/FULL, foreign keys, timeout, paginated output | Concurrent bounded read-only transactions, checkpoint metrics, independent watchdog, backup/restore |
 | DB-05 | Explicit domain persistence interface; ordered transactional migrations applied only by `init` | Alternative backend |
 
@@ -51,8 +65,10 @@ Every CLI command, including reads, takes the exclusive lock for each bounded un
 - The special source ubuntu-fixture is trusted only as local synthetic input; never grant that authority to remote content. The normalized affected claim asserts all builds in the given release/architecture and version range are affected; absent lower bound means no lower bound, absent fixed version means no known upper bound. Unrecognized sources, unmatched release/origin/architecture, invalid versions and conflicting claims return unknown.
 - Manual boundary validation implements the current fixture subset; JSON Schemas describe the wire shape and are not independently executed at runtime. Source-specific semantics and duplicate checks are additional constraints.
 - Policy fixture-policy-v1 is deliberately illustrative, not the approved organizational severity policy. Unknown findings remain visible, and a plausible emergency can receive P0. No SLA clocks or verified closure are implemented.
-- Every accepted material input increments the global revision and enqueues reconciliation atomically. The offline worker processes the newest revision in bounded keyset pages; obsolete pending jobs are marked superseded. Stale findings remain visible, never silently disappear or become verified closed. Removal/disposition, selective matching, retention and source precedence are deferred.
-- Decisions and outbox events commit with finding updates; an interrupted batch rolls back with its cursor. The outbox is append-only until delivery semantics are designed. No claim of exactly-once external delivery.
+- Every spool message is settled by exactly one ingestion receipt (`accepted`, `duplicate`, `superseded` or `rejected`) committed with its effects and job; the message is acknowledged only afterwards. A replay is a no-op; the same message ID with different content, invalid manifests and rejected payloads are quarantined with an alert (`alerts` table, shown by `status`). Late revisions are `superseded`, acknowledged and alerted, not quarantined. Changing an advisory's vulnerability ID or package is rejected.
+- A new advisory head enqueues an `advisory` job over its package (coalesced into an unstarted job for the same target); an activation enqueues a `generation` job over that generation and supersedes the replaced generation's job; `enqueue-reconcile` queues the daily full pass. Each candidate carries a dependency fingerprint; a commit writes items in order up to the first whose fingerprint changed and leaves the cursor before it, so the job re-reads it against current inputs. Unrelated inputs never discard work. The former global epoch survives only as an audit `input_seq`.
+- A finding is `stale` when its latest decision's fingerprint no longer matches current inputs. Stale findings remain visible, never silently disappear or become verified closed. Removal/disposition, retention and source precedence are deferred.
+- Decisions and outbox events commit with finding updates; an interrupted batch rolls back with its cursor. A job whose evaluation fails 5 times becomes `failed` with an alert. The outbox is append-only until delivery semantics are designed (step 4). No claim of exactly-once external delivery.
 
 ## Spool protocol (v0.3 reconciliation, step 1)
 
@@ -67,7 +83,7 @@ Every CLI command, including reads, takes the exclusive lock for each bounded un
 
 `tests/test_spool.py` injects crashes and `ENOSPC` at every protocol step. The delivery receipt payload contract is `vulnmon.common.receipts` ([contracts/receipt.schema.json](contracts/receipt.schema.json)).
 
-Nothing uses the library yet. The CLI still ingests files given as arguments. Connecting the core to spools comes in later steps: the per-batch lock and migrations, then the job model and spool intake, then delivery export and receipts.
+Since step 3 the core consumes the intelligence and inventory spools (`vulnmon.correlatord.intake`). Delivery export and receipt import follow in step 4.
 
 ## Next increment
 
