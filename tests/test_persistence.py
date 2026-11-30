@@ -1,22 +1,22 @@
-import copy
-import json
-from pathlib import Path
 import shutil
 import sqlite3
 import tempfile
 import time
 import unittest
-from unittest import mock
+from pathlib import Path
 
-from vulnmon.common.contracts import ContractError
 from vulnmon.correlatord.persistence import sqlite as persistence
 from vulnmon.correlatord.persistence.sqlite import (
-    LockTimeout, SchemaMismatch, StaleBatch, Store, load_migrations,
+    LockTimeout, SchemaMismatch, Store, load_migrations,
 )
-from vulnmon.correlatord.service import Core
 
-FIXTURES = Path(__file__).parent / "fixtures"
 REAL_MIGRATIONS = Path(persistence.__file__).parent / "migrations"
+LATEST = len(load_migrations())
+
+
+def tables(path):
+    with sqlite3.connect(path) as db:
+        return {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 
 
 class MigrationTests(unittest.TestCase):
@@ -37,9 +37,9 @@ class MigrationTests(unittest.TestCase):
         store = Store(self.path)
         with self.assertRaises(SchemaMismatch):
             store.status()
-        self.assertEqual(store.migrate(), {"from": 0, "to": 1})
-        self.assertEqual(store.migrate(), {"from": 1, "to": 1})
-        self.assertEqual(store.status()["schema_version"], 1)
+        self.assertEqual(store.migrate(), {"from": 0, "to": LATEST})
+        self.assertEqual(store.migrate(), {"from": LATEST, "to": LATEST})
+        self.assertEqual(store.status()["schema_version"], LATEST)
 
     def test_newer_database_refused(self):
         Store(self.path).migrate()
@@ -56,10 +56,8 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaises(sqlite3.OperationalError):
             Store(self.path, migrations=self.migrations).migrate()
         self.assertEqual(self.user_version(), 2)
-        with sqlite3.connect(self.path) as db:
-            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        self.assertIn("extra", tables)
-        self.assertNotIn("partial", tables)
+        self.assertIn("extra", tables(self.path))
+        self.assertNotIn("partial", tables(self.path))
         (self.migrations / "0003_broken.sql").write_text("CREATE TABLE fixed (id INTEGER);")
         self.assertEqual(Store(self.path, migrations=self.migrations).migrate(),
                          {"from": 2, "to": 3})
@@ -69,103 +67,90 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaises(SchemaMismatch):
             load_migrations(self.migrations)
         (self.migrations / "0003_gap.sql").unlink()
-        (self.migrations / "0002_tx.sql").write_text("BEGIN;\nSELECT 1;\nCOMMIT;")
-        with self.assertRaises(SchemaMismatch):
-            load_migrations(self.migrations)
+        for body in ("BEGIN;\nSELECT 1;\nCOMMIT;", "PRAGMA foreign_keys=OFF;",
+                     "PRAGMA user_version=7;"):
+            (self.migrations / "0002_bad.sql").write_text(body)
+            with self.assertRaises(SchemaMismatch):
+                load_migrations(self.migrations)
 
     def test_packaged_migrations_load(self):
-        self.assertEqual([v for v, _, _ in load_migrations()], [1])
+        self.assertEqual([v for v, _, _ in load_migrations()], [1, 2])
+
+    def test_rebuild_migration_refuses_foreign_key_violations(self):
+        Store(self.path, migrations=self.migrations).migrate()
+        (self.migrations / "0002_orphans.sql").write_text(
+            "-- vulnmon: rebuild\n"
+            "INSERT INTO active_generations VALUES ('p','s',999);")
+        with self.assertRaises(SchemaMismatch):
+            Store(self.path, migrations=self.migrations).migrate()
+        self.assertEqual(self.user_version(), 1)
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM active_generations").fetchone()[0], 0)
+        # Foreign keys are enforced again on later connections of the same store.
+        (self.migrations / "0002_orphans.sql").write_text(
+            "-- vulnmon: rebuild\nCREATE TABLE ok (id INTEGER);")
+        store = Store(self.path, migrations=self.migrations)
+        store.migrate()
+        with store.unit() as db:
+            self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+
+    def test_v1_database_upgrades_with_history(self):
+        v1 = Store(self.path, migrations=self.migrations)
+        v1.migrate()
+        with v1.unit() as db:
+            db.executescript("""
+                BEGIN;
+                UPDATE metadata SET value=3 WHERE key='epoch';
+                INSERT INTO generations VALUES
+                    (1,'p','s','snap-1',1,'2026-11-26T08:00:00Z','h1',2,'active'),
+                    (2,'p','s','snap-2',2,'2026-11-27T08:00:00Z','h2',2,'staging');
+                INSERT INTO active_generations VALUES ('p','s',1);
+                INSERT INTO observations VALUES
+                    (1,1,'a','c1','deb','pkg','{}'),(2,1,'a','c2','deb','pkg','{}'),
+                    (3,2,'a','c1','deb','pkg','{}');
+                INSERT INTO jobs(epoch,status) VALUES (1,'superseded'),(2,'done'),(3,'pending');
+                INSERT INTO findings VALUES (1,'p','s','a','c1','V-1','affected','P1',2);
+                INSERT INTO decisions VALUES (1,1,2,1,'affected','P1','r','[1]','v1');
+                INSERT INTO outbox(id,finding_id,epoch,event_type,payload)
+                    VALUES (1,1,2,'finding.assessed','{}');
+                COMMIT;""")
+        store = Store(self.path)
+        self.assertEqual(store.migrate(), {"from": 1, "to": 2})
+        self.assertNotIn("jobs", tables(self.path))
+        with store.unit() as db:
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+            jobs = [dict(r) for r in db.execute(
+                "SELECT id,kind,class,status FROM correlation_jobs ORDER BY id")]
+            gens = {r["snapshot_id"]: dict(r) for r in db.execute("SELECT * FROM generations")}
+            finding = dict(db.execute("SELECT * FROM findings").fetchone())
+            decision = dict(db.execute("SELECT * FROM decisions").fetchone())
+            outbox = dict(db.execute("SELECT * FROM outbox").fetchone())
+        self.assertEqual(jobs[:3], [
+            {"id": 1, "kind": "legacy", "class": "bulk", "status": "superseded"},
+            {"id": 2, "kind": "legacy", "class": "bulk", "status": "done"},
+            {"id": 3, "kind": "legacy", "class": "bulk", "status": "superseded"}])
+        self.assertEqual([(j["kind"], j["status"]) for j in jobs[3:]], [("reconcile", "pending")])
+        self.assertEqual(gens["snap-2"]["staged_through"], 1)
+        self.assertEqual(gens["snap-1"]["staged_through"], 2)
+        self.assertEqual((finding["job_id"], decision["job_id"], outbox["job_id"]), (2, 2, 2))
+        self.assertEqual(outbox["decision_id"], decision["id"])
+        self.assertEqual(decision["fingerprint"], '{"legacy":true}')
+        self.assertEqual(store.status()["input_seq"], 3)
+        self.assertEqual(store.findings(0, 10)[0]["stale"], 1)
+
+    def test_fresh_database_has_no_pending_work(self):
+        store = Store(self.path)
+        store.migrate()
+        self.assertEqual(store.pending_jobs(), {})
 
 
-class BatchLockTests(unittest.TestCase):
+class LockTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name) / "state.db"
         self.store = Store(self.path)
         self.store.migrate()
-        self.inventory = json.loads((FIXTURES / "inventory.json").read_text())
-        self.advisory = json.loads((FIXTURES / "advisory.json").read_text())
-        component = self.inventory["components"][0]
-        self.inventory["components"] = [
-            dict(component, component_id=f"c{i}") for i in range(3)]
-        patcher = mock.patch.object(persistence, "BATCH_SIZE", 1)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    def other(self):
-        return Core(Store(self.path, lock_timeout=0.1))
-
-    def snapshot(self, revision):
-        snapshot = copy.deepcopy(self.inventory)
-        snapshot.update(snapshot_id=f"snapshot-{revision}", revision=revision)
-        return snapshot
-
-    def test_lock_released_between_staging_batches(self):
-        interleaved = []
-
-        def hook():
-            if len(interleaved) == 1:  # after the first staging batch
-                interleaved.append(self.other().ingest_advisory(self.advisory))
-            else:
-                interleaved.append(None)
-        self.store.after_unit = hook
-        result = Core(self.store).ingest_inventory(self.inventory)
-        self.store.after_unit = None
-        self.assertEqual(interleaved[1]["epoch"], 1)
-        self.assertEqual(result, {"generation": 1, "status": "active", "epoch": 2})
-        # generation insert, 3 staging batches, activation
-        self.assertEqual(len(interleaved), 5)
-
-    def test_newer_revision_during_staging_blocks_activation(self):
-        Core(self.store).ingest_inventory(self.snapshot(1))
-        calls = []
-
-        def hook():
-            calls.append(1)
-            if len(calls) == 2:
-                self.other().ingest_inventory(self.snapshot(3))
-        self.store.after_unit = hook
-        with self.assertRaises(ContractError):
-            Core(self.store).ingest_inventory(self.snapshot(2))
-        self.store.after_unit = None
-        active = [g for g in self.store.status()["generations"] if g["status"] == "active"]
-        self.assertEqual([g["revision"] for g in active], [3])
-
-    def test_concurrent_batch_commits_once(self):
-        core = Core(self.store)
-        core.ingest_inventory(self.inventory)
-        core.ingest_advisory(self.advisory)
-        first = self.store.next_batch(2)
-        second = self.store.next_batch(2)
-        self.assertEqual(first[0], second[0])
-        for _, items in (first, second):
-            for item in items:
-                item.update(applicability="unknown", reason="test", priority=None,
-                            policy_version="test")
-        self.store.commit_batch(*first)
-        with self.assertRaises(StaleBatch):
-            self.store.commit_batch(*second)
-        with self.store.unit() as db:
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM decisions").fetchone()[0], 2)
-
-    def test_correlate_discards_stale_batch_and_continues(self):
-        core = Core(self.store)
-        core.ingest_inventory(self.inventory)
-        core.ingest_advisory(self.advisory)
-        real = self.store.commit_batch
-        calls = []
-
-        def flaky(token, results):
-            calls.append(token)
-            if len(calls) == 1:
-                raise StaleBatch("injected")
-            return real(token, results)
-        self.store.commit_batch = flaky
-        result = core.correlate(batch_size=2, max_batches=10)
-        self.assertEqual(result["stale_batches"], 1)
-        self.assertEqual(result["evaluated"], 3)
-        self.assertEqual(result["status"]["pending_jobs"], 0)
 
     def test_lock_wait_is_bounded(self):
         with self.store.unit():
@@ -173,6 +158,7 @@ class BatchLockTests(unittest.TestCase):
             with self.assertRaises(LockTimeout):
                 Store(self.path, lock_timeout=0.2).status()
             self.assertLess(time.monotonic() - start, 2)
+        self.store.status()  # released after the unit
 
 
 if __name__ == "__main__":

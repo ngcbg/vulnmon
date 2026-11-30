@@ -1,0 +1,27 @@
+# Trusted core configuration (docs/design/step3-job-model.md §6.4).
+# Deployment: root-owned, read-only for the core UID. Relative paths resolve
+# against this file's directory. Unknown keys are errors.
+
+[spools.intelligence]
+path = "/var/spool/vulnmon/intelligence"
+producers = ["parse-ubuntu", "vulnctl-dev"]
+# owner_uids = [1234]            # optional: accept only files owned by these UIDs
+# max_message_bytes = 67108864
+
+[spools.inventory]
+path = "/var/spool/vulnmon/inventory"
+producers = ["inventory-ref", "vulnctl-dev"]
+
+[urgency]
+# Only these trusted settings make work urgent; manifest content never does.
+urgent_sources = ["ubuntu-fixture"]
+crown_jewels = [
+    { ecosystem = "deb", package = "example-runtime" },
+]
+
+[scheduler]
+batch_size = 100          # correlation items per batch (1-500)
+budget_seconds = 50       # per invocation; runs on a 1-minute timer
+urgent_ratio = 8          # after 8 urgent steps in a row, serve one lower step
+normal_ratio = 4          # after 4 normal steps in a row, serve one bulk step
+max_wait_seconds = { normal = 300, bulk = 1800 }
