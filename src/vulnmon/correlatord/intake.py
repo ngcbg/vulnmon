@@ -1,20 +1,22 @@
-"""Core consumer side of the spool protocol (design note §4).
+"""Core consumer side of spool protocol v2 (design notes step 3 §4, step 4 §3).
 
-Each public step is bounded: one lock unit for intelligence intake, and one
-lock unit per staging batch for inventory. A message is acknowledged only after
-its receipt has committed; quarantine follows a committed 'rejected' receipt.
-Transient errors propagate to the scheduler and leave the entry in ``new/``.
+The core keeps a bounded window of claimed messages per spool and refills it
+from ``new/`` only when it runs low, so a large backlog is not rescanned on
+every scheduler step. Each public step is bounded: one lock unit for
+intelligence intake, and one lock unit per staging batch for inventory. A
+message is archived only after its receipt has committed; quarantine follows a
+committed 'rejected' receipt. Transient errors propagate to the scheduler and
+leave the claim in ``claim/`` for the next attempt or run.
 """
 from dataclasses import dataclass
 
 from vulnmon import inventoryd, inteld
 from vulnmon.common.contracts import ContractError, canonical
-from vulnmon.common.spool import InvalidMessage, Spool, SpoolConflict, SpoolFull
+from vulnmon.common.spool import InvalidMessage, Spool, SpoolFull
 from .config import INTELLIGENCE, INVENTORY, CoreConfig
 from .persistence.interface import MessageMeta, ReceiptConflict
 
 STAGE_BATCH_SIZE = 500
-SCAN_LIMIT = 256
 
 
 def observation_row(component):
@@ -41,29 +43,40 @@ class Intake:
         self.core = core
         self.config = config
         self.spools = spools if spools is not None else {
-            name: Spool(c.path, max_message_bytes=c.max_message_bytes, expected_uids=c.owner_uids)
+            name: Spool(c.path, max_message_bytes=c.max_message_bytes, expected_uids=c.owner_uids,
+                        max_quarantine_files=c.max_quarantine_files,
+                        max_quarantine_bytes=c.max_quarantine_bytes)
             for name, c in config.spools.items()}
         self.stage_batch_size = stage_batch_size
-        self.skip = set()          # (spool, entry name) skipped for the rest of this run
+        self.skip = set()          # (spool, claim name) skipped for the rest of this run
         self._staging = None       # in-memory cache of the inventory message being staged
 
     # -- discovery ---------------------------------------------------------
 
     def oldest(self, spool_name):
+        """Oldest claimed entry not skipped in this run; refills the claim window."""
         spool = self.spools.get(spool_name)
         if spool is None:
             return None
-        for entry in spool.scan(SCAN_LIMIT):
-            if (spool_name, entry.name) not in self.skip:
-                return entry
-        return None
+        window = self.config.spools[spool_name].claim_window
+        skipped = sum(1 for name, _ in self.skip if name == spool_name)
+
+        def active():
+            return [c for c in spool.claims(window + skipped)
+                    if (spool_name, c.name) not in self.skip]
+        claims = active()
+        if len(claims) < max(1, window // 2):
+            for entry in spool.scan(window - len(claims)):
+                spool.claim(entry)
+            claims = active()
+        return claims[0] if claims else None
 
     # -- shared handling ---------------------------------------------------
 
-    def _quarantine(self, spool_name, entry, reason):
+    def _quarantine(self, spool_name, entry, reason, private_sha256=None):
         self.store.alert("intake", f"{spool_name}/{entry.name}", reason)
         try:
-            self.spools[spool_name].quarantine(entry, reason)
+            self.spools[spool_name].quarantine(entry, reason, private_sha256)
         except SpoolFull:
             self.store.alert("intake", f"{spool_name}/{entry.name}",
                              "quarantine full; poison entry left in new/")
@@ -71,11 +84,7 @@ class Intake:
         return {"outcome": "quarantined", "reason": str(reason)}
 
     def _ack(self, spool_name, message):
-        try:
-            self.spools[spool_name].acknowledge(message)
-        except SpoolConflict:
-            # Replaced after reading; the next read meets the receipt and quarantines it.
-            pass
+        self.spools[spool_name].archive(message)
 
     def _read(self, spool_name, entry):
         """Return (message, meta, outcome); outcome is set when the entry is settled."""
@@ -90,21 +99,24 @@ class Intake:
         try:
             receipt = self.store.receipt(meta)
         except ReceiptConflict as exc:
-            return message, meta, self._quarantine(spool_name, entry, str(exc))
+            return message, meta, self._quarantine(spool_name, entry, str(exc),
+                                                   message.raw_sha256)
         if receipt is not None:
-            # Committed earlier; an interrupted ack or quarantine is completed now.
+            # Committed earlier; an interrupted archive or quarantine is completed now.
             if receipt["result"] == "rejected":
                 return message, meta, self._quarantine(spool_name, entry,
-                                                       f"rejected: {receipt['detail']}")
+                                                       f"rejected: {receipt['detail']}",
+                                                       message.raw_sha256)
             self._ack(spool_name, message)
             return message, meta, {"outcome": "replayed", "result": receipt["result"]}
         return message, meta, None
 
-    def _reject(self, spool_name, entry, meta, exc):
+    def _reject(self, spool_name, entry, meta, exc, private_sha256=None):
         if isinstance(exc, ReceiptConflict):
-            return self._quarantine(spool_name, entry, str(exc))
+            return self._quarantine(spool_name, entry, str(exc), private_sha256)
         self.store.reject(meta, str(exc))
-        return {**self._quarantine(spool_name, entry, f"rejected: {exc}"), "outcome": "rejected"}
+        return {**self._quarantine(spool_name, entry, f"rejected: {exc}", private_sha256),
+                "outcome": "rejected"}
 
     # -- intelligence ------------------------------------------------------
 
@@ -117,7 +129,7 @@ class Intake:
             result = self.store.accept_advisory(meta, advisory,
                                                 self.core.classify_advisory(advisory))
         except ContractError as exc:
-            return self._reject(INTELLIGENCE, entry, meta, exc)
+            return self._reject(INTELLIGENCE, entry, meta, exc, message.raw_sha256)
         self._ack(INTELLIGENCE, message)
         return {"outcome": result["result"], **{k: v for k, v in result.items() if k != "result"}}
 
@@ -140,7 +152,7 @@ class Intake:
             result = self.store.activate_generation(
                 cache.meta, cache.generation, self.core.classify_generation(cache.snapshot))
         except ContractError as exc:
-            return self._reject(INVENTORY, entry, cache.meta, exc)
+            return self._reject(INVENTORY, entry, cache.meta, exc, cache.message.raw_sha256)
         self._ack(INVENTORY, cache.message)
         return {"outcome": result["result"], **{k: v for k, v in result.items() if k != "result"}}
 
@@ -152,7 +164,7 @@ class Intake:
             snapshot = inventoryd.validate(message.payload)
             state = self.store.begin_generation(meta, snapshot)
         except ContractError as exc:
-            return self._reject(INVENTORY, entry, meta, exc)
+            return self._reject(INVENTORY, entry, meta, exc, message.raw_sha256)
         if state["final"]:
             self._ack(INVENTORY, message)
             return {"outcome": state["result"],

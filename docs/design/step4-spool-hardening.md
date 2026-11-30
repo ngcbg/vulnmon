@@ -1,6 +1,6 @@
 # Step 4 design note: spool hardening (claim protocol v2)
 
-**Status:** draft for owner approval. No code until approved.
+**Status:** approved by the owner on 2026-11-30 and implemented on `feature/spool-hardening`. Answers to §8: (1) the consumer is a member of the producer's group; (2) producers may withdraw their own pending entries, which is accepted and documented; (3) the proposed defaults stand; (4) the two-UID test runs only in the container script (`contrib/dev/test-crossuid.sh`), not in GitHub CI. §9 lists the implementation notes.
 **Addresses:** the external implementation review of `13c994f` (`VULNMON-IMPLEMENTATION-REVIEW.md`), items R-01, R-02, R-03, R-04, R-08 and R-09.
 **Base:** `feature/job-model` (step 3). This branch is `feature/spool-hardening`, stacked on it.
 **Implements:** ARCHITECTURE.md v0.3 §9.3, consumer side, across separate identities.
@@ -160,7 +160,7 @@ Valid manifests and their canonical hashes do not change. A test pins the fixtur
 | `correlatord/config.py` | Optional per spool: `claim_window`, `max_quarantine_files`, `max_quarantine_bytes`. |
 | `contracts/protocol.md` | Rewritten as protocol v2: layout and permissions table, crash table, known limits. |
 | `DEVELOPMENT.md` (R-09) | Replace "Next increment" with the v0.3 plan: steps 5–6 and stage 3; no resident daemon or IPC. |
-| CI | A two-UID step under `sudo`. |
+| CI | Unchanged. Owner decision: the two-UID test runs only via `contrib/dev/test-crossuid.sh`. |
 
 **No DB migration.** Receipts already dedupe by `(spool, message_id, content_sha256)`.
 
@@ -178,3 +178,12 @@ Valid manifests and their canonical hashes do not change. A test pins the fixtur
 2. **Producer may delete its own pending entries.** This is inherent to POSIX and is the same capability as not publishing. Accept and document?
 3. **Defaults:** `claim_window = 32`, `max_examine = 10_000`, quarantine limit 1,000 files / 256 MiB, JSON maximum depth 32, integer literals up to 64 digits.
 4. **CI two-UID step:** run it with `sudo` on the GitHub runner (it creates throwaway users there), or only in the container script?
+
+## 9. Implementation notes (2026-11-30)
+
+- **No change was needed to make the two-UID tests pass.** All five passed on the first run. They prove the consumer **cannot** hard-link producer files (the premise of R-01), so the test would detect a regression to v1 acknowledgement.
+- **Deterministic crash points** have new names: `claim.renamed`, `archive.written`, `archive.linked`, `archive.claim_unlinked`, `quarantine.moved` and `quarantine.reason_written`. They replace the `ack.*` points. `tests/test_crash.py` adds two `SIGKILL` points that sit outside the spool library:
+  - `stage.committed`: after an inventory staging batch commits;
+  - `core.committed`: after the receipt commits, before the archive.
+- **`vulnmon-core maintain`** runs `Spool.maintain()` for each configured spool. It is meant for a daily timer. It is not part of `run`, because it lists `done/`.
+- **`Spool.acknowledge()` is removed**, replaced by `archive()`. `read()` accepts only claimed entries.

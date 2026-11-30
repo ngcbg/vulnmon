@@ -1,14 +1,19 @@
 import errno
 import os
 from pathlib import Path
+import stat
 import tempfile
+import time
 import unittest
 
 from vulnmon.common import receipts
-from vulnmon.common.contracts import ContractError, canonical, loads
+from vulnmon.common.contracts import ContractError, canonical, digest, loads
 from vulnmon.common.spool import (
-    InvalidMessage, Quota, Spool, SpoolConflict, SpoolError, SpoolFull, make_manifest,
+    InvalidMessage, Quota, Spool, SpoolConflict, SpoolError, SpoolFull, claim_stem,
+    make_manifest,
 )
+
+FIXTURES = Path(__file__).parent / "fixtures"
 
 
 class Crash(Exception):
@@ -44,18 +49,61 @@ class SpoolTests(unittest.TestCase):
     def raw_entry(self, name, data):
         (self.root / "new" / name).write_bytes(data)
 
-    def test_roundtrip_and_archive(self):
+    def claim_one(self, spool=None):
+        spool = spool or self.spool
+        (entry,) = spool.scan()
+        return spool.claim(entry)
+
+    def test_layout_modes(self):
+        modes = {d: stat.S_IMODE(os.stat(self.root / d).st_mode) for d in self.ls(".")}
+        self.assertEqual(modes, {"tmp": 0o700, "new": 0o1770, "claim": 0o700,
+                                 "done": 0o700, "quarantine": 0o700})
+
+    def test_roundtrip_claim_and_archive(self):
         published = self.spool.publish(manifest())
         self.assertFalse(published.duplicate)
         self.assertEqual(self.ls("tmp"), [])
-        entries = self.spool.scan()
-        self.assertEqual([e.name for e in entries], ["msg-1.json"])
-        message = self.spool.read(entries[0], kinds={"inventory.snapshot"}, producers={"fixture"})
-        self.assertEqual(message.payload, {"value": 1})
-        self.assertTrue(self.spool.acknowledge(message))
+        claim = self.claim_one()
         self.assertEqual(self.ls("new"), [])
-        self.assertEqual(len(self.ls("done")), 1)
-        self.assertFalse(self.spool.acknowledge(message))
+        self.assertEqual(claim_stem(claim.name), "msg-1")
+        message = self.spool.read(claim, kinds={"inventory.snapshot"}, producers={"fixture"})
+        self.assertEqual(message.payload, {"value": 1})
+        self.assertTrue(self.spool.archive(message))
+        self.assertEqual((self.ls("claim"), self.ls("done")),
+                         ([], [f"msg-1.{message.content_sha256[:16]}.json"]))
+        self.assertFalse(self.spool.archive(message))   # idempotent
+
+    def test_archive_holds_private_bytes_not_producer_inode(self):
+        self.spool.publish(manifest())
+        claim = self.claim_one()
+        message = self.spool.read(claim)
+        producer_inode = (self.root / "claim" / claim.name).stat().st_ino
+        # The producer mutates its inode (e.g. through a retained descriptor).
+        with open(self.root / "claim" / claim.name, "r+b") as handle:
+            handle.write(b"XXXX")
+        self.spool.archive(message)
+        archived = self.root / "done" / self.ls("done")[0]
+        self.assertEqual(archived.read_bytes(), message.raw)
+        self.assertNotEqual(archived.stat().st_ino, producer_inode)
+        self.assertEqual(archived.stat().st_nlink, 1)
+
+    def test_replacement_after_claim_stays_pending(self):
+        """Review R-02: acknowledgement must never consume an unprocessed replacement."""
+        self.spool.publish(manifest())
+        claim = self.claim_one()
+        message = self.spool.read(claim)
+        replacement = manifest(payload={"value": 2})
+        self.assertFalse(self.spool.publish(replacement).duplicate)
+        self.spool.archive(message)
+        self.assertEqual(self.ls("new"), ["msg-1.json"])
+        again = self.spool.read(self.claim_one())
+        self.assertEqual(again.payload, {"value": 2})
+
+    def test_claim_of_vanished_entry_returns_none(self):
+        self.spool.publish(manifest())
+        (entry,) = self.spool.scan()
+        self.assertIsNotNone(self.spool.claim(entry))
+        self.assertIsNone(self.spool.claim(entry))
 
     def test_identical_retry_is_idempotent_conflict_never_overwrites(self):
         self.spool.publish(manifest())
@@ -65,7 +113,7 @@ class SpoolTests(unittest.TestCase):
             self.spool.publish(manifest(payload={"value": 2}))
         with self.assertRaises(SpoolConflict):
             self.spool.publish(manifest(kind="advisory.normalized"))
-        self.assertEqual(self.spool.read("msg-1.json").payload, {"value": 1})
+        self.assertEqual(self.spool.read(self.claim_one()).payload, {"value": 1})
 
     def test_crash_before_link_publishes_nothing(self):
         for point in ("publish.tmp_created", "publish.tmp_written", "publish.tmp_synced"):
@@ -80,6 +128,12 @@ class SpoolTests(unittest.TestCase):
             self.faulty("publish.tmp_written", OSError(errno.ENOSPC, "No space")).publish(manifest())
         self.assertEqual(ctx.exception.errno, errno.ENOSPC)
         self.assertEqual((self.ls("new"), self.ls("tmp")), ([], []))
+        self.spool.publish(manifest())
+        message = self.spool.read(self.claim_one())
+        with self.assertRaises(OSError):
+            self.faulty("archive.written", OSError(errno.ENOSPC, "No space")).archive(message)
+        self.assertEqual(len(self.ls("claim")), 1)
+        self.assertEqual(self.ls("done"), [])
 
     def test_crash_after_link_retry_completes(self):
         for i, point in enumerate(("publish.linked", "publish.dir_synced")):
@@ -89,35 +143,35 @@ class SpoolTests(unittest.TestCase):
                     self.faulty(point).publish(m)
                 self.assertEqual(self.ls("tmp"), [])
                 self.assertTrue(self.spool.publish(m).duplicate)
-                self.assertEqual(self.spool.read(f"msg-{i}.json").content_sha256,
-                                 m["content_sha256"])
+        for claim in [self.spool.claim(e) for e in self.spool.scan()]:
+            self.assertEqual(self.spool.read(claim).content_sha256,
+                             digest({"value": 1}))
 
-    def test_interrupted_acknowledgement_is_replayable(self):
-        for i, point in enumerate(("ack.linked", "ack.archived", "ack.unlinked")):
+    def test_crash_after_claim_is_recovered_from_claims(self):
+        self.spool.publish(manifest())
+        (entry,) = self.spool.scan()
+        with self.assertRaises(Crash):
+            self.faulty("claim.renamed").claim(entry)
+        self.assertEqual(self.ls("new"), [])
+        (claim,) = self.spool.claims()
+        self.assertTrue(claim.valid_name)
+        self.assertEqual(self.spool.read(claim).message_id, "msg-1")
+
+    def test_interrupted_archive_is_replayable(self):
+        for i, point in enumerate(("archive.written", "archive.linked", "archive.claim_unlinked")):
             with self.subTest(point=point):
                 self.spool.publish(manifest(f"ack-{i}"))
-                message = self.spool.read(f"ack-{i}.json")
+                message = self.spool.read(self.claim_one())
                 with self.assertRaises(Crash):
-                    self.faulty(point).acknowledge(message)
-                if point == "ack.unlinked":
-                    self.assertFalse(self.spool.acknowledge(message))
+                    self.faulty(point).archive(message)
+                again = [c for c in self.spool.claims() if claim_stem(c.name) == f"ack-{i}"]
+                if point == "archive.claim_unlinked":
+                    self.assertEqual(again, [])
                 else:
-                    again = self.spool.read(f"ack-{i}.json")
-                    self.assertEqual(again.content_sha256, message.content_sha256)
-                    self.assertTrue(self.spool.acknowledge(again))
-                self.assertNotIn(f"ack-{i}.json", self.ls("new"))
-        self.assertEqual(len(self.ls("done")), 3)
-
-    def test_replaced_entry_is_not_acknowledged(self):
-        self.spool.publish(manifest())
-        message = self.spool.read("msg-1.json")
-        path = self.root / "new" / "msg-1.json"
-        path.unlink()  # the replacement may reuse the inode number
-        path.write_bytes(canonical(manifest(payload={"value": 2})).encode())
-        with self.assertRaises(SpoolConflict):
-            self.spool.acknowledge(message)
-        self.assertEqual(self.ls("new"), ["msg-1.json"])
-        self.assertEqual(self.ls("done"), [])
+                    self.assertTrue(self.spool.archive(self.spool.read(again[0])))
+                self.assertEqual(self.ls("claim"), [])
+        self.assertEqual(len([n for n in self.ls("done") if not n.startswith(".")]), 3)
+        self.assertEqual([n for n in self.ls("done") if n.startswith(".")], [])
 
     def test_hostile_entries_rejected_and_quarantined(self):
         good = manifest("good")
@@ -126,10 +180,13 @@ class SpoolTests(unittest.TestCase):
             "not-json.json": b"{",
             "dupkey.json": b'{"a":1,"a":2}',
             "nan.json": b'{"a":NaN}',
+            "overflow.json": canonical(good).replace('"value":1', '"value":1e999').encode(),
+            "utf16.json": canonical(good).encode("utf-16"),
+            "bigint.json": canonical(good).replace('"value":1', '"value":' + "9" * 5000).encode(),
             "deep.json": b"[" * 100000 + b"]" * 100000,
             "bad-hash.json": canonical(bad_hash).encode(),
             "renamed.json": canonical(good).encode(),
-            "oversize.json": b" " * 2048,
+            "oversize.json": b" " * 200000,
             "bad name.json": canonical(good).encode(),
             "no-suffix": canonical(good).encode(),
         }
@@ -141,37 +198,78 @@ class SpoolTests(unittest.TestCase):
         hardlinked.write_bytes(canonical(manifest("hard")).encode())
         os.link(hardlinked, self.root / "new" / "hard.json")
         os.link(hardlinked, self.root / "hardcopy")
-        spool = Spool(self.root, max_message_bytes=1024, max_quarantine=100)
+        spool = Spool(self.root, max_message_bytes=100000, max_quarantine_files=100)
         entries = spool.scan(limit=100)
         self.assertEqual(len(entries), len(cases) + 3)
         for entry in entries:
             with self.subTest(entry=entry.name):
-                with self.assertRaises(InvalidMessage):
-                    spool.read(entry)
-                self.assertIsNotNone(spool.quarantine(entry, "test rejection"))
-        self.assertEqual(self.ls("new"), [])
+                claim = spool.claim(entry)
+                with self.assertRaises(InvalidMessage):   # never a bare ValueError
+                    spool.read(claim)
+                self.assertIsNotNone(spool.quarantine(claim, "test rejection"))
+        self.assertEqual((self.ls("new"), self.ls("claim")), ([], []))
         self.assertEqual(spool.stats().quarantined, len(entries))
         self.assertTrue(os.path.exists("/etc/passwd"))
 
     def test_kind_producer_and_owner_checks(self):
         self.spool.publish(manifest())
+        claim = self.claim_one()
         for kw in ({"kinds": {"advisory.normalized"}}, {"producers": {"other"}}):
             with self.subTest(**{k: sorted(v) for k, v in kw.items()}), \
                     self.assertRaises(InvalidMessage):
-                self.spool.read("msg-1.json", **kw)
+                self.spool.read(claim, **kw)
         with self.assertRaises(InvalidMessage):
-            Spool(self.root, expected_uids={os.getuid() + 1}).read("msg-1.json")
-        Spool(self.root, expected_uids={os.getuid()}).read("msg-1.json")
+            Spool(self.root, expected_uids={os.getuid() + 1}).read(claim)
+        Spool(self.root, expected_uids={os.getuid()}).read(claim)
 
-    def test_quarantine_bounded(self):
+    def test_quarantine_limits_count_reasons_and_bytes(self):
         for i in range(3):
             self.raw_entry(f"p{i}.json", b"{")
-        spool = Spool(self.root, max_quarantine=2)
-        spool.quarantine("p0.json", "x")
-        spool.quarantine("p1.json", "x")
+        spool = Spool(self.root, max_quarantine_files=4)   # 2 entries + 2 reason records
+        claims = [spool.claim(e) for e in spool.scan()]
+        spool.quarantine(claims[0], "x")
+        spool.quarantine(claims[1], "x")
         with self.assertRaises(SpoolFull):
-            spool.quarantine("p2.json", "x")
-        self.assertEqual(self.ls("new"), ["p2.json"])
+            spool.quarantine(claims[2], "x")
+        self.assertEqual(len(self.ls("claim")), 1)    # poison stays claimed, not in new/
+        self.assertEqual(len(self.ls("quarantine")), 4)
+        self.raw_entry("big.json", b"x" * 5000)
+        spool = Spool(self.root, max_quarantine_bytes=4000)
+        big = spool.claim("big.json")
+        with self.assertRaises(SpoolFull):
+            spool.quarantine(big, "x")
+
+    def test_interrupted_quarantine_repaired_by_maintenance(self):
+        self.raw_entry("p.json", b"{")
+        claim = self.spool.claim("p.json")
+        with self.assertRaises(Crash):
+            self.faulty("quarantine.moved").quarantine(claim, "x")
+        (entry,) = self.ls("quarantine")
+        orphan = self.root / "quarantine" / "gone.1.2.reason.json"
+        orphan.write_bytes(b"{}")
+        os.utime(orphan, (1, 1))
+        abandoned = self.root / "done" / ".m.1.ab.tmp"
+        abandoned.write_bytes(b"partial")
+        os.utime(abandoned, (1, 1))
+        result = self.spool.maintain()
+        self.assertEqual(result, {"reasons_added": 1, "orphan_reasons_removed": 1,
+                                  "archive_tmp_removed": 1})
+        self.assertEqual(self.ls("quarantine"), [entry, entry + ".reason.json"])
+        reason = loads((self.root / "quarantine" / (entry + ".reason.json")).read_bytes())
+        self.assertEqual(reason["reason"], "interrupted quarantine")
+        self.assertEqual(self.spool.maintain()["reasons_added"], 0)
+
+    def test_bounded_scan_keeps_oldest(self):
+        for i in range(30):
+            self.raw_entry(f"m{i:02d}.json", b"{}")
+            os.utime(self.root / "new" / f"m{i:02d}.json", ns=(i * 10**9, (100 - i) * 10**9))
+        spool = Spool(self.root)
+        self.assertEqual([e.name for e in spool.scan(limit=3)],
+                         ["m29.json", "m28.json", "m27.json"])
+        self.assertFalse(spool.last_scan_truncated)
+        limited = Spool(self.root, max_examine=10)
+        self.assertEqual(len(limited.scan(limit=5)), 5)
+        self.assertTrue(limited.last_scan_truncated)
 
     def test_unsafe_directories_rejected(self):
         new = self.root / "new"
@@ -186,7 +284,17 @@ class SpoolTests(unittest.TestCase):
             with self.assertRaises(SpoolError):
                 self.spool.scan()
         finally:
-            os.chmod(new, 0o750)
+            os.chmod(new, 0o1770)
+        for private in ("claim", "done", "quarantine", "tmp"):
+            os.chmod(self.root / private, 0o770)
+            try:
+                with self.subTest(private=private), self.assertRaises(SpoolError):
+                    if private == "tmp":
+                        self.spool.publish(manifest("x"))
+                    else:
+                        self.spool.stats() if private != "done" else self.spool.maintain()
+            finally:
+                os.chmod(self.root / private, 0o700)
 
     def test_quota_reserves_urgent_capacity(self):
         size = len(canonical(manifest("q-0")).encode()) + 1
@@ -214,12 +322,13 @@ class SpoolTests(unittest.TestCase):
         self.assertEqual(self.ls("tmp"), ["keep"])
         self.assertIsNone(self.spool.stats().oldest_age_seconds)
         self.spool.publish(manifest())
+        self.spool.publish(manifest("msg-2"))
+        claim = self.spool.claim("msg-1.json")
         stats = self.spool.stats()
-        self.assertEqual((stats.files, stats.quarantined), (1, 0))
+        self.assertEqual((stats.files, stats.claimed, stats.quarantined), (1, 1, 0))
         self.assertGreaterEqual(stats.oldest_age_seconds, 0)
-        message = self.spool.read("msg-1.json")
-        self.spool.acknowledge(message)
-        os.utime(self.root / "done" / os.listdir(self.root / "done")[0], (1, 1))
+        self.spool.archive(self.spool.read(claim))
+        os.utime(self.root / "done" / self.ls("done")[0], (1, 1))
         self.assertEqual(self.spool.prune_done(60), 1)
 
     def test_published_file_mode_and_bytes(self):
@@ -238,13 +347,30 @@ class ManifestAndReceiptTests(unittest.TestCase):
                               kw.get("message_id", "m"), {}, kw.get("created_at"))
         with self.assertRaises(ContractError):
             make_manifest("a.b", "p", "m", [])
+        with self.assertRaises(ContractError):        # canonical serialization errors
+            make_manifest("a.b", "p", "m", {"x": float("inf")})
 
-    def test_strict_loader_bounds(self):
-        for raw in (b"[" * 200000 + b"]" * 200000, b'{"a":1,"a":2}', b"\xff", b"1e999x"):
-            with self.subTest(raw=raw[:8]), self.assertRaises(ContractError):
+    def test_strict_loader(self):
+        """Review R-03: every malformed input is a ContractError."""
+        cases = [b"[" * 200000 + b"]" * 200000, b'{"a":1,"a":2}', b"\xff", b"1e999x",
+                 b'{"a":1e999}', b'{"a":-1e999}', '{"a":1}'.encode("utf-16"),
+                 '{"a":1}'.encode("utf-32"), b"\xef\xbb\xbf{}", b'{"a":' + b"9" * 5000 + b"}",
+                 b'{"a":' + b"1" * 65 + b"}", b"[" * 33 + b"]" * 33, b'"\xed\xa0\x80"']
+        for raw in cases:
+            with self.subTest(raw=raw[:12]), self.assertRaises(ContractError):
                 loads(raw)
         with self.assertRaises(ContractError):
             loads(b"[1]", limit=2)
+        self.assertEqual(loads(b"[" * 32 + b"]" * 32), loads(b"[" * 32 + b"]" * 32))
+        self.assertEqual(loads(b'{"a":-12,"b":1.5,"c":"\\u00e9"}'), {"a": -12, "b": 1.5, "c": "é"})
+        self.assertEqual(loads(b'{"a":' + b"9" * 64 + b"}"), {"a": int("9" * 64)})
+
+    def test_fixture_hashes_unchanged(self):
+        """Strict parsing must not change canonical hashes of valid input."""
+        for name, expected in (("inventory.json", "e1eb0d37c006eb79"),
+                               ("advisory.json", "4131d41f525326cb")):
+            payload = loads((FIXTURES / name).read_bytes())
+            self.assertEqual(digest(payload)[:16], expected)
 
     def test_receipt_validation(self):
         good = {"event_id": "e1", "attempt_id": "a1", "channel": "pager", "outcome": "delivered",

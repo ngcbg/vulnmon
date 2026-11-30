@@ -1,5 +1,6 @@
 """Deliberately narrow v1 fixture contracts; no remote input is supported."""
 import hashlib
+import math
 import json
 from datetime import datetime
 from pathlib import Path
@@ -11,9 +12,16 @@ class ContractError(ValueError):
     pass
 
 
+MAX_DEPTH = 32
+MAX_INT_DIGITS = 64
+
+
 def canonical(value):
-    return json.dumps(value, sort_keys=True, separators=(",", ":"),
-                      ensure_ascii=True, allow_nan=False)
+    try:
+        return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                          ensure_ascii=True, allow_nan=False)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ContractError(f"value cannot be serialized canonically: {exc}") from exc
 
 
 def digest(value):
@@ -33,16 +41,57 @@ def _bad_constant(value):
     raise ContractError(f"invalid JSON constant: {value}")
 
 
+def _finite_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ContractError("non-finite JSON number")
+    return value
+
+
+def _bounded_int(text):
+    if len(text.lstrip("-")) > MAX_INT_DIGITS:
+        raise ContractError("JSON integer literal too long")
+    return int(text)
+
+
+def _check_depth(value):
+    stack = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, (dict, list)):
+            if depth > MAX_DEPTH:
+                raise ContractError("input nesting too deep")
+            children = item.values() if isinstance(item, dict) else item
+            stack.extend((child, depth + 1) for child in children)
+
+
 def loads(raw, limit=MAX_INPUT_BYTES):
-    """Strict bounded JSON: duplicate keys, NaN/Infinity and deep nesting are rejected."""
+    """Strict bounded UTF-8 JSON (protocol v2, review R-03).
+
+    Rejected as ContractError: oversize input, non-UTF-8 or BOM-prefixed bytes,
+    duplicate keys, NaN/Infinity literals, overflowing floats, integer literals
+    over MAX_INT_DIGITS digits and nesting deeper than MAX_DEPTH.
+    """
     if len(raw) > limit:
         raise ContractError("input exceeds size limit")
+    if isinstance(raw, (bytes, bytearray)):
+        if raw.startswith(b"\xef\xbb\xbf"):
+            raise ContractError("byte order mark not allowed")
+        try:
+            raw = bytes(raw).decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ContractError(f"input is not valid UTF-8: {exc}") from exc
     try:
-        return json.loads(raw, object_pairs_hook=_unique, parse_constant=_bad_constant)
+        value = json.loads(raw, object_pairs_hook=_unique, parse_constant=_bad_constant,
+                           parse_float=_finite_float, parse_int=_bounded_int)
+    except ContractError:
+        raise
     except RecursionError as exc:
         raise ContractError("input nesting too deep") from exc
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (ValueError, UnicodeError) as exc:  # includes JSONDecodeError
         raise ContractError(f"invalid JSON: {exc}") from exc
+    _check_depth(value)
+    return value
 
 
 def load(path):
