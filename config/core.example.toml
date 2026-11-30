@@ -7,6 +7,9 @@ path = "/var/spool/vulnmon/intelligence"
 producers = ["parse-ubuntu", "vulnctl-dev"]
 # owner_uids = [1234]            # optional: accept only files owned by these UIDs
 # max_message_bytes = 67108864
+# claim_window = 32               # messages claimed and in flight per spool
+# max_quarantine_files = 1000     # entries + reason records
+# max_quarantine_bytes = 268435456
 
 [spools.inventory]
 path = "/var/spool/vulnmon/inventory"

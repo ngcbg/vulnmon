@@ -9,7 +9,9 @@ import hashlib
 from pathlib import Path
 import tomllib
 
-from vulnmon.common.spool import DEFAULT_MAX_MESSAGE_BYTES
+from vulnmon.common.spool import (
+    DEFAULT_MAX_MESSAGE_BYTES, DEFAULT_MAX_QUARANTINE_BYTES, DEFAULT_MAX_QUARANTINE_FILES,
+)
 
 INTELLIGENCE, INVENTORY = "intelligence", "inventory"
 SPOOL_KINDS = {INTELLIGENCE: "advisory.revision", INVENTORY: "inventory.snapshot"}
@@ -26,6 +28,9 @@ class SpoolConfig:
     producers: frozenset
     owner_uids: frozenset | None = None
     max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES
+    claim_window: int = 32
+    max_quarantine_files: int = DEFAULT_MAX_QUARANTINE_FILES
+    max_quarantine_bytes: int = DEFAULT_MAX_QUARANTINE_BYTES
 
     @property
     def kind(self):
@@ -85,7 +90,9 @@ def parse(data, base=Path("."), sha256=""):
     _keys(spool_tables, "spools", (), tuple(SPOOL_KINDS))
     for name, table in spool_tables.items():
         where = f"spools.{name}"
-        _keys(table, where, ("path", "producers"), ("owner_uids", "max_message_bytes"))
+        _keys(table, where, ("path", "producers"), ("owner_uids", "max_message_bytes",
+                                                     "claim_window", "max_quarantine_files",
+                                                     "max_quarantine_bytes"))
         if not isinstance(table["path"], str) or not table["path"]:
             raise ConfigError(f"{where}.path must be a string")
         uids = table.get("owner_uids")
@@ -96,7 +103,12 @@ def parse(data, base=Path("."), sha256=""):
         spools[name] = SpoolConfig(
             name, (base / table["path"]).resolve(), _strings(table["producers"], f"{where}.producers"),
             uids, _int(table.get("max_message_bytes", DEFAULT_MAX_MESSAGE_BYTES),
-                       f"{where}.max_message_bytes", 1024, DEFAULT_MAX_MESSAGE_BYTES))
+                       f"{where}.max_message_bytes", 1024, DEFAULT_MAX_MESSAGE_BYTES),
+            _int(table.get("claim_window", 32), f"{where}.claim_window", 1, 1000),
+            _int(table.get("max_quarantine_files", DEFAULT_MAX_QUARANTINE_FILES),
+                 f"{where}.max_quarantine_files", 2, 10**6),
+            _int(table.get("max_quarantine_bytes", DEFAULT_MAX_QUARANTINE_BYTES),
+                 f"{where}.max_quarantine_bytes", 1024, 2**40))
     urgency = data.get("urgency", {})
     _keys(urgency, "urgency", (), ("urgent_sources", "crown_jewels"))
     jewels = set()

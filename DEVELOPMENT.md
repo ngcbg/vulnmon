@@ -1,6 +1,6 @@
 # Development baseline — first vertical slice
 
-Implementation baseline: [architecture v0.2](https://github.com/ngcbg/vulnmon/blob/41aa16d0aa3b54e92bbcb985f772424c30bfb3bf/ARCHITECTURE.md). The current [architecture v0.3](ARCHITECTURE.md) is a proposed revision; this prototype has not yet been reconciled with its requirements. Reconciliation with v0.3 is in progress: steps 0–3 (spool protocol, per-unit lock and migrations, targeted jobs with work classes and spool intake) are implemented; see [docs/design/step3-job-model.md](docs/design/step3-job-model.md). This is an offline fixture prototype, not a monitoring service or a release. No real alerts, network access, LLM calls or production inventory collection occur.
+Implementation baseline: [architecture v0.2](https://github.com/ngcbg/vulnmon/blob/41aa16d0aa3b54e92bbcb985f772424c30bfb3bf/ARCHITECTURE.md). The current [architecture v0.3](ARCHITECTURE.md) is a proposed revision; this prototype has not yet been reconciled with its requirements. Reconciliation with v0.3 is in progress: steps 0–4 (spool protocol v2, per-unit lock and migrations, targeted jobs with work classes and spool intake) are implemented; see [docs/design/step3-job-model.md](docs/design/step3-job-model.md). This is an offline fixture prototype, not a monitoring service or a release. No real alerts, network access, LLM calls or production inventory collection occur.
 
 ## Run from a checkout
 
@@ -39,7 +39,10 @@ Non-Ubuntu hosts lack `dpkg` and `python3-apt`, so Debian-matching tests are ski
 ```sh
 contrib/dev/test-ubuntu.sh                       # full unittest discovery
 contrib/dev/test-ubuntu.sh python3 -m unittest tests.test_core -v
+contrib/dev/test-crossuid.sh                     # producer and consumer as separate UIDs
 ```
+
+`test-crossuid.sh` runs the container as root only to create two users and the [protocol layout](contracts/protocol.md#layout-and-permissions); every spool and core operation then runs as its own unprivileged user. `tests/test_crash.py` kills child processes with `SIGKILL` at each protocol point and checks recovery in a new process (process crashes, not power loss).
 
 The synthetic fixture describes an affected fictional Ubuntu package with a provisional P0. A fixed build is not a production-verified remediation. CLI JSON output is a development interface; the outbox is evidence of event creation, not a notification delivery queue with consumer leases yet.
 
@@ -70,23 +73,48 @@ Every CLI command, including reads, takes the exclusive lock for each bounded un
 - A finding is `stale` when its latest decision's fingerprint no longer matches current inputs. Stale findings remain visible, never silently disappear or become verified closed. Removal/disposition, retention and source precedence are deferred.
 - Decisions and outbox events commit with finding updates; an interrupted batch rolls back with its cursor. A job whose evaluation fails 5 times becomes `failed` with an alert. The outbox is append-only until delivery semantics are designed (step 4). No claim of exactly-once external delivery.
 
-## Spool protocol (v0.3 reconciliation, step 1)
+## Spool protocol (v0.3 reconciliation, steps 1 and 4)
 
-`vulnmon.common.spool` implements the durable filesystem hand-off of architecture v0.3 §9.3. The exact behaviour is specified in [contracts/protocol.md](contracts/protocol.md) and the envelope in [contracts/manifest.schema.json](contracts/manifest.schema.json). It covers:
+`vulnmon.common.spool` implements the durable filesystem hand-off of architecture v0.3 §9.3. Protocol v2 (step 4) replaces the v1 hard-link acknowledgement, which failed across UIDs under `protected_hardlinks`. The consumer now claims by `rename()` and archives a consumer-owned copy of the accepted bytes. The exact behaviour is specified in [contracts/protocol.md](contracts/protocol.md) and the envelope in [contracts/manifest.schema.json](contracts/manifest.schema.json). It covers:
 
 - no-clobber publication with file and directory sync;
 - idempotent retries;
 - bounded strict reading that rejects symlinks;
-- acknowledgement only after commit;
-- bounded quarantine;
+- strict UTF-8 JSON, rejecting non-finite numbers, huge integers and deep nesting;
+- claim before processing, and archive only after commit;
+- bounded scanning and a claim window;
+- quarantine bounded by files and bytes, with maintenance;
 - advisory quotas with an urgent reserve.
 
-`tests/test_spool.py` injects crashes and `ENOSPC` at every protocol step. The delivery receipt payload contract is `vulnmon.common.receipts` ([contracts/receipt.schema.json](contracts/receipt.schema.json)).
+`tests/test_spool.py` injects crashes and `ENOSPC` at every protocol step. `tests/test_crash.py` repeats the key points with real `SIGKILL`, and `tests/test_crossuid.py` uses separate UIDs. The delivery receipt payload contract is `vulnmon.common.receipts` ([contracts/receipt.schema.json](contracts/receipt.schema.json)).
 
 Since step 3 the core consumes the intelligence and inventory spools (`vulnmon.correlatord.intake`). Delivery export and receipt import follow in step 4.
 
-## Next increment
+## Next increments (v0.3 reconciliation)
 
-Implement an authenticated local core service, bounded priority-aware scheduler and separate read-only query path; then incremental correlation, immutable raw evidence and production Ubuntu adapters. Add finding and event contracts, migrations, durable notification leases/retries, independent health checks and point-in-time replay before live alerting. Run fault-injection and representative storage/load tests on the target VM.
+Done:
+- **Step 0:** Ubuntu test container.
+- **Step 1:** spool protocol.
+- **Step 2:** per-unit writer lock and migrations.
+- **Step 3:** targeted jobs, work classes, spool intake with receipts.
+- **Step 4:** spool protocol v2, covering external review items R-01–R-04, R-08 and R-09.
 
-Reserved modules are intentionally importable packages with no runtime behaviour. Web UI, systemd services and external inventory production remain outside this increment.
+Next:
+1. **Step 5: delivery and reporting.** The outbox is exported to a delivery spool. A stub notify worker with a fake provider publishes delivery receipts, which the core imports. Report snapshots are exported, so `vulnctl` and the watchdog stop opening the live database.
+2. **Step 6: contracts v2.**
+   - coverage per capability;
+   - provenance and fix availability;
+   - positive observations from incomplete inventory (review R-06);
+   - evidence scope kept separate from applicability (review R-07);
+   - an `apt_pkg` matcher with a `dpkg` differential fallback.
+3. **Architecture stage 3:**
+   - isolated fetch and parse identities and real source adapters (Ubuntu USN/OSV, Composer OSV, KEV);
+   - deterministic early warning;
+   - paging with acknowledgement and escalation;
+   - the independent watchdog and heartbeat;
+   - systemd units with the spool ownership of [contracts/protocol.md](contracts/protocol.md);
+   - replay and fault-injection gates.
+
+The execution model remains the v0.3 one: short-lived core invocations from timers or path units, communicating only through durable spools, and an exclusive core UID that owns the database. No resident daemon or IPC service is planned without a separate justification.
+
+Reserved modules are intentionally importable packages with no runtime behaviour. Web UI and external inventory production remain outside these increments.

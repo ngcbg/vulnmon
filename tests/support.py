@@ -7,7 +7,7 @@ import time
 import unittest
 
 from vulnmon.common.contracts import digest
-from vulnmon.common.spool import Spool, make_manifest
+from vulnmon.common.spool import Spool, claim_stem, make_manifest
 from vulnmon.correlatord import config as core_config
 from vulnmon.correlatord.intake import Intake
 from vulnmon.correlatord.persistence.sqlite import Store
@@ -93,7 +93,10 @@ class CoreTestCase(unittest.TestCase):
         return result
 
     def pending(self, spool):
-        return [e.name for e in self.spools[spool].scan(1000)]
+        """Messages not yet completed: published in new/ or claimed and in flight."""
+        names = [e.name for e in self.spools[spool].scan(1000)]
+        names += [claim_stem(c.name) + ".json" for c in self.spools[spool].claims()]
+        return sorted(names)
 
     def query(self, sql, *args):
         with self.store.unit() as db:

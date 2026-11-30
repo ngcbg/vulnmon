@@ -95,6 +95,8 @@ def dispatch(args):
         for name, spool_config in config.spools.items():
             stats = Spool(spool_config.path).stats()
             result["spools"][name] = {"pending": stats.files, "bytes": stats.bytes,
+                                      "claimed": stats.claimed,
                                       "oldest_age_seconds": stats.oldest_age_seconds,
-                                      "quarantined": stats.quarantined}
+                                      "quarantined": stats.quarantined,
+                                      "quarantine_bytes": stats.quarantine_bytes}
     return result

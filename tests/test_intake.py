@@ -2,7 +2,8 @@ import sqlite3
 import unittest
 from unittest import mock
 
-from vulnmon.common.spool import make_manifest
+from vulnmon.common.contracts import canonical
+from vulnmon.common.spool import claim_stem, make_manifest
 from vulnmon.correlatord.config import INTELLIGENCE, INVENTORY
 from vulnmon.correlatord.intake import Intake
 
@@ -28,13 +29,13 @@ class IntelligenceIntakeTests(CoreTestCase):
     def test_crash_between_commit_and_ack_replays_as_noop(self):
         self.publish_advisory(advisory(), message_id="adv-1")
         spool = self.spools[INTELLIGENCE]
-        real = spool.acknowledge
-        with mock.patch.object(spool, "acknowledge", side_effect=OSError("crash before ack")):
+        real = spool.archive
+        with mock.patch.object(spool, "archive", side_effect=OSError("crash before archive")):
             result = self.runner().run(budget_seconds=60, max_steps=1)
         self.assertEqual(len(result["errors"]), 1)
         self.assertEqual(self.pending(INTELLIGENCE), ["adv-1.json"])
         self.assertEqual(len(self.receipts()), 1)
-        self.assertEqual(spool.acknowledge, real)
+        self.assertEqual(spool.archive, real)
         result = self.drain()
         self.assertEqual(result["intake"], {"intelligence:replayed": 1})
         self.assertEqual(len(self.receipts()), 1)
@@ -104,6 +105,31 @@ class IntelligenceIntakeTests(CoreTestCase):
         self.assertEqual(self.spools[INTELLIGENCE].stats().quarantined, 0)
         self.assertIn("out-of-order", self.alerts()[0]["reason"])
 
+    def test_poison_json_is_quarantined_not_retried(self):
+        """Review R-03 at the consumer: overflowing floats etc. are invalid messages."""
+        raw = canonical(make_manifest("advisory.revision", PRODUCER, "poison",
+                                      advisory())).replace('"revision":1', '"revision":1e999')
+        with open(f"{self.spools[INTELLIGENCE].root}/new/poison.json", "w") as handle:
+            handle.write(raw)
+        result = self.drain()
+        self.assertEqual(result["intake"], {"intelligence:quarantined": 1})
+        self.assertIn("non-finite", self.alerts()[0]["reason"])
+        self.assertEqual(self.pending(INTELLIGENCE), [])
+
+    def test_claim_window_bounds_in_flight_messages(self):
+        for i in range(40):
+            self.publish_advisory(advisory(advisory_id=f"A{i}", vulnerability_id=f"V{i}"),
+                                  message_id=f"adv-{i:02d}")
+        spool = self.spools[INTELLIGENCE]
+        first = self.intake.oldest(INTELLIGENCE)
+        self.assertEqual(claim_stem(first.name), "adv-00")
+        self.assertEqual((len(spool.claims()), len(spool.scan(100))), (32, 8))
+        first_run = self.runner().run(budget_seconds=60, max_steps=20)
+        self.assertLessEqual(len(spool.claims()), 32)
+        accepted = first_run["intake"]["intelligence:accepted"]
+        self.assertEqual(accepted + self.drain()["intake"]["intelligence:accepted"], 40)
+        self.assertEqual(self.pending(INTELLIGENCE), [])
+
     def test_identity_changes_rejected(self):
         self.publish_advisory(advisory(), message_id="adv-1")
         self.drain()
@@ -154,7 +180,8 @@ class InventoryIntakeTests(CoreTestCase):
         self.publish_inventory(inventory(2, components=[None, None]), message_id="inv-2")
         self.runner().run(budget_seconds=60, max_steps=2)     # inv-2 is staging
         other = Intake(self.store, self.core, self.config, spools=self.spools)
-        other.skip.add((INVENTORY, "inv-2.json"))
+        (claim,) = self.spools[INVENTORY].claims()      # inv-2, in flight
+        other.skip.add((INVENTORY, claim.name))
         self.publish_inventory(inventory(3), message_id="inv-3")
         Runner = type(self.runner())
         Runner(self.core, other, self.config, clock=self.clock).run(budget_seconds=60)
