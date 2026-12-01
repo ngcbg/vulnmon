@@ -73,6 +73,8 @@ class CrossUidTests(unittest.TestCase):
             f'[spools.{name}]\npath = "{path}"\nproducers = ["vulnctl-dev"]\n'
             f'owner_uids = [{prod.pw_uid}]\n' for name, path in self.layout.items())
             + '[urgency]\nurgent_sources = ["ubuntu-fixture"]\n'
+            + '[sources.ubuntu-fixture]\ntrust = "fixture"\n'
+            + 'authority = { vendor = "ubuntu", provenance = ["distro_archive"] }\n'
             + f'[reports]\npath = "{core / "reports"}"\n')
         os.chmod(self.config, 0o644)
         self.as_user(CONSUMER, "-m", "vulnmon.correlatord.cli", "--db", str(self.db),

@@ -36,7 +36,9 @@ jobs:
           printf '%s\n' \
             '[spools.intelligence]' 'path = "spool/intelligence"' 'producers = ["vulnctl-dev"]' \
             '[spools.inventory]' 'path = "spool/inventory"' 'producers = ["vulnctl-dev"]' \
-            '[urgency]' 'urgent_sources = ["ubuntu-fixture"]' > "$tmp/core.toml"
+            '[urgency]' 'urgent_sources = ["ubuntu-fixture"]' \
+            '[sources.ubuntu-fixture]' 'trust = "fixture"' \
+            'authority = { vendor = "ubuntu", provenance = ["distro_archive"] }' > "$tmp/core.toml"
           printf '%s\n' \
             '[spools.receipts]' 'path = "spool/receipts"' 'producers = ["notify"]' \
             '[delivery]' 'path = "spool/delivery"' 'routes = { P0 = ["page"], P1 = ["digest"] }' \
