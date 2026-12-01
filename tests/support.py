@@ -53,6 +53,7 @@ def advisory(**changes):
 class CoreTestCase(unittest.TestCase):
     urgency = {"urgent_sources": [], "crown_jewels": []}
     scheduler = {}
+    extra_config = {}      # e.g. {"delivery": {...}, "reports": {...}}
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -60,16 +61,20 @@ class CoreTestCase(unittest.TestCase):
         self.dir = Path(tmp.name)
         self.clock = Clock()
         self.config = core_config.parse({
-            "spools": {name: {"path": f"spool/{name}", "producers": [PRODUCER]}
+            "spools": {name: {"path": f"spool/{name}", "producers": [
+                           "notify" if name == core_config.RECEIPTS else PRODUCER]}
                        for name in core_config.SPOOL_KINDS},
             "urgency": copy.deepcopy(self.urgency),
-            "scheduler": copy.deepcopy(self.scheduler)}, self.dir)
+            "scheduler": copy.deepcopy(self.scheduler),
+            **copy.deepcopy(self.extra_config)}, self.dir)
         self.spools = {}
         for name, spool_config in self.config.spools.items():
             self.spools[name] = Spool(spool_config.path)
             self.spools[name].ensure()
         self.store = Store(self.dir / "state.db", clock=self.clock)
         self.store.migrate()
+        if self.config.delivery is not None:
+            Spool(self.config.delivery.path).ensure()
         self.core = Core(self.store, self.config)
         self.intake = Intake(self.store, self.core, self.config, spools=self.spools)
 

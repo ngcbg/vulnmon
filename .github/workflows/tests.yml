@@ -37,13 +37,28 @@ jobs:
             '[spools.intelligence]' 'path = "spool/intelligence"' 'producers = ["vulnctl-dev"]' \
             '[spools.inventory]' 'path = "spool/inventory"' 'producers = ["vulnctl-dev"]' \
             '[urgency]' 'urgent_sources = ["ubuntu-fixture"]' > "$tmp/core.toml"
-          vulnctl() { python3 -m vulnmon.cli --db "$tmp/state.db" --config "$tmp/core.toml" "$@"; }
-          vulnctl init
+          printf '%s\n' \
+            '[spools.receipts]' 'path = "spool/receipts"' 'producers = ["notify"]' \
+            '[delivery]' 'path = "spool/delivery"' 'routes = { P0 = ["page"], P1 = ["digest"] }' \
+            '[reports]' 'path = "reports"' >> "$tmp/core.toml"
+          printf '%s\n' \
+            '[delivery]' 'path = "spool/delivery"' 'producers = ["core"]' \
+            '[receipts]' 'path = "spool/receipts"' '[journal]' 'path = "notify/journal.db"' \
+            '[channels.page]' 'provider = "fake"' '[channels.digest]' 'provider = "fake"' \
+            > "$tmp/notify.toml"
+          core() { python3 -m vulnmon.correlatord.cli --db "$tmp/state.db" --config "$tmp/core.toml" "$@"; }
+          vulnctl() { python3 -m vulnmon.cli --config "$tmp/core.toml" --reports "$tmp/reports" "$@"; }
+          core init --create-spools
           vulnctl ingest-inventory tests/fixtures/inventory.json
           vulnctl ingest-advisory tests/fixtures/advisory.json
-          python3 -m vulnmon.correlatord.cli --db "$tmp/state.db" --config "$tmp/core.toml" run
+          core run
+          python3 -m vulnmon.notifyd.cli --config "$tmp/notify.toml" run
+          core run
+          core report
           vulnctl findings | tee "$tmp/findings.json"
           grep -q '"applicability": "affected"' "$tmp/findings.json"
+          vulnctl deliveries | tee "$tmp/deliveries.json"
+          grep -q '"status": "delivered"' "$tmp/deliveries.json"
           vulnctl events
           vulnctl status
 

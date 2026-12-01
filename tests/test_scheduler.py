@@ -146,7 +146,9 @@ class ConfigTests(unittest.TestCase):
     def test_example_config_is_valid(self):
         example = Path(__file__).parents[1] / "config" / "core.example.toml"
         config = core_config.load(example)
-        self.assertEqual(sorted(config.spools), ["intelligence", "inventory"])
+        self.assertEqual(sorted(config.spools), ["intelligence", "inventory", "receipts"])
+        self.assertEqual(config.delivery.routes, {"P0": ("page",), "P1": ("digest",)})
+        self.assertEqual(config.reports.keep, 24)
 
     def test_strict_validation(self):
         bad = [

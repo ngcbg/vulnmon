@@ -72,9 +72,11 @@ class CrossUidTests(unittest.TestCase):
         self.config.write_text("".join(
             f'[spools.{name}]\npath = "{path}"\nproducers = ["vulnctl-dev"]\n'
             f'owner_uids = [{prod.pw_uid}]\n' for name, path in self.layout.items())
-            + '[urgency]\nurgent_sources = ["ubuntu-fixture"]\n')
+            + '[urgency]\nurgent_sources = ["ubuntu-fixture"]\n'
+            + f'[reports]\npath = "{core / "reports"}"\n')
         os.chmod(self.config, 0o644)
-        self.as_user(CONSUMER, "-m", "vulnmon.cli", "--db", str(self.db), "init")
+        self.as_user(CONSUMER, "-m", "vulnmon.correlatord.cli", "--db", str(self.db),
+                     "--config", str(self.config), "init")
 
     def as_user(self, user, *args, check=True):
         result = subprocess.run(
@@ -101,8 +103,11 @@ class CrossUidTests(unittest.TestCase):
         self.assertEqual(summary["errors"], [])
         self.assertEqual(summary["intake"]["intelligence:accepted"], 1)
         self.assertEqual(summary["intake"]["inventory:accepted"], 1)
-        findings = json.loads(self.as_user(CONSUMER, "-m", "vulnmon.cli", "--db", str(self.db),
-                                           "findings").stdout)
+        self.as_user(CONSUMER, "-m", "vulnmon.correlatord.cli", "--db", str(self.db),
+                     "--config", str(self.config), "report")
+        findings = json.loads(self.as_user(CONSUMER, "-m", "vulnmon.cli", "--reports",
+                                           str(self.root / "core" / "reports"),
+                                           "findings").stdout)["findings"]
         self.assertEqual(len(findings), 1)
         cons = pwd.getpwnam(CONSUMER).pw_uid
         for base in self.layout.values():

@@ -1,56 +1,51 @@
-"""Local development CLI, not a network service or production management API.
+"""``vulnctl``: local development and read CLI. It never opens the core database.
 
-``ingest-*`` publish into the core's spools (the single ingestion path); the
-core consumes them in ``run``.
+``ingest-*`` publish into the core's spools (the single ingestion path).
+``status``, ``findings``, ``events`` and ``deliveries`` read the latest report
+snapshot published by the core (architecture v0.3 §8.2; step 5 design note §8).
+Database setup and scheduler runs are ``vulnmon-core`` commands.
 """
 import argparse
 import json
 import os
-import sqlite3
 import sys
+import time
 
-from vulnmon.common.contracts import digest, load
+from vulnmon.common.contracts import ContractError, digest, load
 from vulnmon.common.spool import Spool, SpoolError, make_manifest
 from vulnmon.correlatord import config as core_config
-from vulnmon.correlatord.cli import build, emit
-from vulnmon.correlatord.persistence.sqlite import Store
+from vulnmon.correlatord.persistence._db import parse_iso
+from vulnmon.correlatord.report import load_latest
 
 DEV_PRODUCER = "vulnctl-dev"
 INGEST = {"ingest-inventory": core_config.INVENTORY, "ingest-advisory": core_config.INTELLIGENCE}
-NEEDS_DB = {"init", "run", "enqueue-reconcile", "status", "findings", "events"}
-NEEDS_CONFIG = {"run", *INGEST}
+READS = ("status", "findings", "events", "deliveries")
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="vulnctl")
-    parser.add_argument("--db", help="local development database")
-    parser.add_argument("--config", help="core.toml (spools, urgency, scheduler)")
+    parser.add_argument("--config", help="core.toml (spool locations), for ingest-*")
+    parser.add_argument("--reports", help="report directory published by the core")
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("init", help="migrate the database; with --config also create spools")
     for name in INGEST:
         sub.add_parser(name, help="publish a JSON file into the core spool").add_argument("path")
-    run = sub.add_parser("run", help="same as vulnmon-core run")
-    run.add_argument("--budget-seconds", type=float)
-    run.add_argument("--max-steps", type=int)
-    sub.add_parser("enqueue-reconcile")
-    sub.add_parser("status")
-    for name in ("findings", "events"):
-        p = sub.add_parser(name)
+    sub.add_parser("status", help="status from the latest report snapshot")
+    for name in READS[1:]:
+        p = sub.add_parser(name, help=f"{name} from the latest report snapshot")
         p.add_argument("--after", type=int, default=0)
         p.add_argument("--limit", type=int, default=100)
     args = parser.parse_args(argv)
     os.umask(0o077)
     try:
-        if args.command in NEEDS_DB and not args.db:
-            raise ValueError(f"{args.command} requires --db")
-        if args.command in NEEDS_CONFIG and not args.config:
+        if args.command in INGEST and not args.config:
             raise ValueError(f"{args.command} requires --config")
-        if args.command in ("findings", "events") and not (
-            args.after >= 0 and 1 <= args.limit <= 500
-        ):
+        if args.command in READS and not args.reports:
+            raise ValueError(f"{args.command} requires --reports")
+        if args.command in READS[1:] and not (args.after >= 0 and 1 <= args.limit <= 500):
             raise ValueError("invalid pagination")
-        return emit(dispatch(args))
-    except (OSError, ValueError, RuntimeError, SpoolError, sqlite3.Error) as exc:
+        print(json.dumps(dispatch(args), indent=2, ensure_ascii=True, default=str))
+        return 0
+    except (OSError, ValueError, RuntimeError, SpoolError, ContractError) as exc:
         print(f"vulnctl: {exc}", file=sys.stderr)
         return 1
 
@@ -68,35 +63,14 @@ def dispatch(args):
                           max_message_bytes=spool_config.max_message_bytes).publish(manifest)
         return {"spool": spool_config.name, "message_id": published.message_id,
                 "duplicate": published.duplicate}
-    if args.command == "init":
-        result = Store(args.db).migrate()
-        if args.config:
-            config = core_config.load(args.config)
-            for spool_config in config.spools.values():
-                Spool(spool_config.path).ensure()
-            result["spools"] = sorted(config.spools)
-        return result
-    if args.command == "run":
-        _, _, _, runner = build(args.db, args.config)
-        if args.max_steps is not None and args.max_steps < 1:
-            raise ValueError("--max-steps must be positive")
-        return runner.run(args.budget_seconds, args.max_steps)
-    store = Store(args.db)
-    if args.command == "enqueue-reconcile":
-        return store.enqueue_reconcile()
-    if args.command == "findings":
-        return store.findings(args.after, args.limit)
-    if args.command == "events":
-        return store.events(args.after, args.limit)
-    result = store.status()
-    if args.config:
-        config = core_config.load(args.config)
-        result["spools"] = {}
-        for name, spool_config in config.spools.items():
-            stats = Spool(spool_config.path).stats()
-            result["spools"][name] = {"pending": stats.files, "bytes": stats.bytes,
-                                      "claimed": stats.claimed,
-                                      "oldest_age_seconds": stats.oldest_age_seconds,
-                                      "quarantined": stats.quarantined,
-                                      "quarantine_bytes": stats.quarantine_bytes}
-    return result
+    report = load_latest(args.reports)
+    meta = {"generated_at": report["generated_at"],
+            "age_seconds": round(time.time() - parse_iso(report["generated_at"]), 3),
+            "instance_id": report["instance_id"]}
+    if args.command == "status":
+        return {"report": meta, **report["status"],
+                "findings_truncated": report["findings_truncated"],
+                "recent_alerts": report["alerts"][:10]}
+    key = {"findings": "findings", "events": "events", "deliveries": "deliveries"}[args.command]
+    rows = [r for r in report[key] if r["id"] > args.after][:args.limit]
+    return {"report": meta, key: rows}

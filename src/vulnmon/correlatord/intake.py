@@ -11,9 +11,10 @@ leave the claim in ``claim/`` for the next attempt or run.
 from dataclasses import dataclass
 
 from vulnmon import inventoryd, inteld
+from vulnmon.common import receipts
 from vulnmon.common.contracts import ContractError, canonical
 from vulnmon.common.spool import InvalidMessage, Spool, SpoolFull, claim_base
-from .config import INTELLIGENCE, INVENTORY, CoreConfig
+from .config import INTELLIGENCE, INVENTORY, RECEIPTS, CoreConfig
 from .persistence.interface import MessageMeta, ReceiptConflict
 
 STAGE_BATCH_SIZE = 500
@@ -131,6 +132,22 @@ class Intake:
         except ContractError as exc:
             return self._reject(INTELLIGENCE, entry, meta, exc, message.raw_sha256)
         self._ack(INTELLIGENCE, message)
+        return {"outcome": result["result"], **{k: v for k, v in result.items() if k != "result"}}
+
+    # -- delivery receipts (step 5 design note §7) -------------------------
+
+    def step_receipt(self, entry):
+        message, meta, settled = self._read(RECEIPTS, entry)
+        if settled is not None:
+            return settled
+        try:
+            if self.config.delivery is None:
+                raise ContractError("delivery is not configured")
+            receipt = receipts.validate(message.payload)
+            result = self.store.accept_delivery_receipt(meta, receipt, self.config.delivery)
+        except ContractError as exc:   # unknown or mismatched attempt: forged or stale
+            return self._reject(RECEIPTS, entry, meta, exc, message.raw_sha256)
+        self._ack(RECEIPTS, message)
         return {"outcome": result["result"], **{k: v for k, v in result.items() if k != "result"}}
 
     # -- inventory ---------------------------------------------------------

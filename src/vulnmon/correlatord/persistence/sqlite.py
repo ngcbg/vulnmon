@@ -7,7 +7,6 @@ reconciliation pages. Work that spans units revalidates its preconditions when
 it commits (docs/design/step3-job-model.md).
 """
 from contextlib import contextmanager
-from datetime import datetime, timezone
 from importlib.resources import files
 import fcntl
 import json
@@ -17,6 +16,8 @@ import sqlite3
 import time
 
 from vulnmon.common.contracts import ContractError, canonical, digest
+from ._db import _transaction, iso, parse_iso  # noqa: F401  (re-exported)
+from .delivery import DeliveryStore
 from .interface import MessageMeta, ReceiptConflict, StaleBatch
 
 MAX_JOB_ATTEMPTS = 5
@@ -58,32 +59,11 @@ def load_migrations(source=None):
     return found
 
 
-def iso(seconds):
-    return datetime.fromtimestamp(seconds, timezone.utc).isoformat(
-        timespec="microseconds").replace("+00:00", "Z")
-
-
-def parse_iso(text):
-    return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
-
-
-@contextmanager
-def _transaction(db):
-    db.execute("BEGIN IMMEDIATE")
-    try:
-        yield
-        db.execute("COMMIT")
-    except BaseException:
-        if db.in_transaction:
-            db.execute("ROLLBACK")
-        raise
-
-
 def _job_target(kind, **target):
     return canonical(target) if kind != "reconcile" else "{}"
 
 
-class Store:
+class Store(DeliveryStore):
     def __init__(self, path, *, lock_timeout=5.0, migrations=None, clock=time.time):
         self.path = Path(path).resolve()
         self.lock_path = Path(str(self.path) + ".writer.lock")
@@ -516,8 +496,11 @@ class Store:
         # A short batch is the last one: its commit also completes the job.
         return (job_id, *cursor, len(rows) < limit), results
 
-    def commit_job_batch(self, token, results):
+    def commit_job_batch(self, token, results, routing=None):
         """Commit items in order up to the first whose dependencies changed.
+
+        ``routing(priority)`` -> [(channel, class, deliver_within_seconds)]: each
+        new outbox event gets its deliveries in the same transaction (step 5).
 
         The cursor stops just before that item, so this job re-reads it (and
         everything after it) against current inputs on its next batch. A stale
@@ -571,13 +554,22 @@ class Store:
                      item["reason"], canonical(item["evidence_ids"]), canonical(fingerprint),
                      item["policy_version"])).lastrowid
                 if old is None or (old["applicability"], old["priority"]) != (applicability, priority):
-                    db.execute(
+                    component = item["component"]
+                    fixed = sorted({a["fixed_version"] for a in item["advisories"]
+                                    if a.get("fixed_version")})
+                    outbox_id = db.execute(
                         """INSERT INTO outbox(finding_id,job_id,decision_id,event_type,payload)
                            VALUES (?,?,?,?,?)""",
                         (finding_id, job_id, decision_id, "finding.assessed",
                          canonical({"applicability": applicability, "priority": priority,
                                     "reason": item["reason"],
-                                    "vulnerability_id": item["vulnerability_id"]})))
+                                    "vulnerability_id": item["vulnerability_id"],
+                                    # Step 5 envelope subject (owner decision Q3: versions).
+                                    "asset_id": item["asset_id"],
+                                    "package": component["name"],
+                                    "installed_version": component["version"],
+                                    "fixed_versions": fixed}))).lastrowid
+                    self._route(db, outbox_id, priority, routing)
             if committed is not None:
                 db.execute(
                     """UPDATE correlation_jobs SET observation_cursor=?,vulnerability_cursor=?,
@@ -627,19 +619,62 @@ class Store:
 
     def findings(self, after, limit):
         with self.unit() as db:
-            rows = [dict(r) for r in db.execute(
-                """SELECT f.*,d.observation_id,d.reason,d.evidence,d.fingerprint,d.policy_version
-                   FROM findings f JOIN decisions d ON d.id=(
-                       SELECT MAX(id) FROM decisions WHERE finding_id=f.id)
-                   WHERE f.id>? ORDER BY f.id LIMIT ?""", (after, limit))]
-            for row in rows:
-                # Stale: the decision's inputs are no longer the current inputs.
-                current = self._fingerprint(db, row["observation_id"], row["vulnerability_id"])
-                stored = json.loads(row["fingerprint"])
-                row["stale"] = int(not current["active"] or stored.get("generation_id")
-                                   != current["generation_id"] or stored.get(
-                                       "advisory_revisions") != current["advisory_revisions"])
-            return rows
+            return self._findings(db, after, limit)
+
+    @classmethod
+    def _findings(cls, db, after, limit):
+        """Findings with their latest decision; shared with report snapshots."""
+        rows = [dict(r) for r in db.execute(
+            """SELECT f.*,d.observation_id,d.reason,d.evidence,d.fingerprint,d.policy_version
+               FROM findings f JOIN decisions d ON d.id=(
+                   SELECT MAX(id) FROM decisions WHERE finding_id=f.id)
+               WHERE f.id>? ORDER BY f.id LIMIT ?""", (after, limit))]
+        for row in rows:
+            # Stale: the decision's inputs are no longer the current inputs.
+            current = cls._fingerprint(db, row["observation_id"], row["vulnerability_id"])
+            stored = json.loads(row["fingerprint"])
+            row["stale"] = int(not current["active"] or stored.get("generation_id")
+                               != current["generation_id"] or stored.get(
+                                   "advisory_revisions") != current["advisory_revisions"])
+        return rows
+
+    # -- report snapshots (step 5 §8) ----------------------------------------
+
+    @staticmethod
+    def _state_token(db):
+        """Cheap fingerprint of reportable state; a change makes a report due."""
+        one = lambda sql: db.execute(sql).fetchone()[0]   # noqa: E731
+        return canonical({
+            "seq": one("SELECT value FROM metadata WHERE key='epoch'"),
+            "decisions": one("SELECT MAX(id) FROM decisions"),
+            "alerts": one("SELECT MAX(id) FROM alerts"),
+            "receipts": one("SELECT MAX(id) FROM ingestion_receipts"),
+            "jobs": one("SELECT MAX(updated_at) FROM correlation_jobs"),
+            "staged": one("SELECT TOTAL(staged_through) + COUNT(*) FROM generations"),
+            "deliveries": one("SELECT MAX(updated_at) FROM deliveries"),
+            "attempts": one("SELECT MAX(updated_at) FROM delivery_attempts")})
+
+    def report_due(self, cfg):
+        """(due, seconds overdue or since last report) for the report step."""
+        now = self.clock()
+        with self.unit() as db:
+            last = db.execute("SELECT generated_at,state_token FROM reports "
+                              "ORDER BY id DESC LIMIT 1").fetchone()
+            if last is None:
+                return True, 0.0
+            age = now - parse_iso(last["generated_at"])
+            if age >= cfg.max_age_seconds:
+                return True, age - cfg.max_age_seconds
+            if age >= cfg.interval_seconds and self._state_token(db) != last["state_token"]:
+                return True, age - cfg.interval_seconds
+            return False, None
+
+    def record_report(self, generated_at, state_token, name, sha256, findings, truncated):
+        with self.unit() as db, _transaction(db):
+            return db.execute(
+                """INSERT INTO reports(generated_at,state_token,name,sha256,findings,truncated)
+                   VALUES (?,?,?,?,?,?)""",
+                (generated_at, state_token, name, sha256, findings, int(truncated))).lastrowid
 
     def events(self, after, limit):
         with self.unit() as db:

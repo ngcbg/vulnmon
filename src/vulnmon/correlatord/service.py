@@ -1,14 +1,20 @@
-"""Application facade: work classification and bounded correlation steps."""
-from . import policy
+"""Application facade: work classification and bounded core steps."""
+from vulnmon.common.contracts import loads
+from vulnmon.common.spool import Spool, SpoolError
+from . import policy, report
 from .config import CoreConfig
 from .matchers import reconcile
 from .persistence.interface import Persistence, StaleBatch
 
 
 class Core:
-    def __init__(self, store: Persistence, config: CoreConfig | None = None):
+    def __init__(self, store: Persistence, config: CoreConfig | None = None, *,
+                 delivery_spool=None):
         self.store = store
         self.config = config or CoreConfig()
+        self.delivery_spool = delivery_spool
+        if delivery_spool is None and self.config.delivery is not None:
+            self.delivery_spool = Spool(self.config.delivery.path)
 
     # -- trusted classification (design note §6.1) --------------------------
 
@@ -39,7 +45,8 @@ class Core:
                         priority=policy.priority(item["component"], match, item["advisories"]),
                         policy_version=policy.VERSION)
         try:
-            result = self.store.commit_job_batch(token, candidates)
+            routing = self.config.delivery.route if self.config.delivery else None
+            result = self.store.commit_job_batch(token, candidates, routing)
         except StaleBatch:
             return {"evaluated": len(candidates), "written": 0, "stale_items": 0,
                     "stale_batches": 1, "done": False}
@@ -55,3 +62,30 @@ class Core:
             if step["done"]:
                 break
         return total
+
+    # -- delivery export (step 5 design note §5) ---------------------------
+
+    def export_step(self, delivery_id):
+        """Unit A (attempt + stored envelope) -> publish without lock -> unit B."""
+        attempt = self.store.begin_export(delivery_id)
+        if attempt is None:
+            return {"exported": 0}
+        manifest = loads(attempt["manifest"].encode())
+        try:
+            published = self.delivery_spool.publish(manifest, urgent=attempt["class"] == "urgent")
+        except (OSError, SpoolError) as exc:   # spool full, disk full: nothing was sent
+            self.store.export_failed(delivery_id, repr(exc))
+            return {"exported": 0, "export_failed": 1}
+        self.store.export_published(attempt["attempt_id"])
+        return {"exported": 1, "recovered": int(attempt["recovered"]),
+                "duplicate": int(published.duplicate)}
+
+    def delivery_sweep(self):
+        if self.config.delivery is None:
+            return {}
+        return self.store.delivery_sweep(self.config.delivery)
+
+    # -- report snapshots (§8) ---------------------------------------------
+
+    def report_step(self):
+        return report.export(self.store, self.config.reports)
