@@ -37,6 +37,9 @@ producers = ["notify"]
 [delivery]
 path = "spool/delivery"
 routes = { P0 = ["page"] }
+[sources.ubuntu-fixture]
+authority = { vendor = "ubuntu", provenance = ["distro_archive"] }
+trust = "fixture"
 """
 NOTIFY = """
 [delivery]

@@ -214,7 +214,34 @@ class InterleavingTests(CoreTestCase):
 class ApplicabilityTests(CoreTestCase):
     def test_unknown_origin(self):
         component = dict(inventory()["components"][0], origin="custom")
-        self.assertEqual(evaluate(component, advisory()).applicability, Applicability.UNKNOWN)
+        self.assertEqual(evaluate(component, advisory(), self.config.sources).applicability,
+                         Applicability.UNKNOWN)
+
+    def test_unlisted_source_is_never_authoritative(self):
+        """Step 6 §9: trust comes from [sources], not from a hard-coded name."""
+        component = inventory()["components"][0]
+        match = evaluate(component, advisory(source="other-feed"), self.config.sources)
+        self.assertEqual(match.applicability, Applicability.UNKNOWN)
+        self.assertIn("not trusted", match.reason)
+        self.assertEqual(evaluate(component, advisory(), {}).applicability,
+                         Applicability.UNKNOWN)
+        # And an untrusted source cannot raise P0, even for an edge RCE.
+        from vulnmon.correlatord import policy
+        self.assertIsNone(policy.priority(component, match, [advisory(source="other-feed",
+                                                                        known_exploited=True)],
+                                          self.config.sources))
+
+    @unittest.skipUnless(DPKG, "Ubuntu dpkg required")
+    def test_decision_records_comparator_and_trust(self):
+        self.publish_inventory(inventory(1))
+        self.publish_advisory(advisory())
+        self.drain()
+        evidence = self.store.findings(0, 10)[0]["evidence"]
+        import json
+        evidence = json.loads(evidence)
+        self.assertIn(evidence["comparator"], ("apt_pkg", "dpkg"))
+        self.assertEqual(evidence["trust"], {"ubuntu-fixture": "fixture"})
+        self.assertEqual(len(evidence["revisions"]), 1)
 
     @unittest.skipUnless(DPKG, "Ubuntu dpkg required")
     def test_affected_fixed_and_rollback(self):

@@ -239,3 +239,14 @@ A source not listed here is never authoritative: its entries are `unresolved` at
    Right definition, or should crown jewels alone (without `edge`) be the critical set?
 5. **v1 input rejected after migration**, with stored v1 evidence read through an upgrade function and never rewritten. Agree?
 6. **Defaults:** evaluation budget 2 s per batch; errors per capability at most 16; the five capability names in §4.
+
+## 15. Implementation notes: PR 6a (2026-12-01)
+
+- **`[sources]` in `core.toml`:** `authority = { vendor, provenance }` and `trust` ∈ `fixture | authenticated`. Until inventory v2 (PR 6b), the matcher checks the vendor against the v1 component `origin`; the provenance list is validated now and enforced in 6b. Policy version is now `fixture-policy-v2`: P0 requires a configured source instead of the name `ubuntu-fixture`.
+- **Decision evidence** is now an object, `{"revisions": [...], "comparator": "apt_pkg"|"dpkg"|null, "trust": {source: level}}`, instead of a bare list of revision IDs. Older decisions keep their list form; reports show both. PR 6c extends this object with the evidence selection.
+- **Validator stricter than dpkg in one case:** the differential test found that `apt_pkg` and `dpkg` order a *signed* epoch (`+1:1.0`, which dpkg's `strtol` accepts) differently. Such versions are never legitimate, so `versions.valid` rejects them and the result is `unknown`. The test asserts these are the only differences (`versions.STRICTER_THAN_DPKG`). Otherwise the validator equals `dpkg --validate-version` on the corpus.
+- **Tests:**
+  - `tests/test_versions.py`: about 300 generated and hand-picked versions; the validator and `apt_pkg` compared with `dpkg`; the `dpkg` fallback; an unavailable comparator is explicit;
+  - `tests/test_evaluation_budget.py`: a slow comparator clock, restart after every step, prefix commits, no skipped candidate, no early completion;
+  - trust tests in `tests/test_core.py`.
+- **Run summary** gains `evaluation_seconds_total`, `evaluation_seconds_max` and `truncated_batches`.

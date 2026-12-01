@@ -31,6 +31,9 @@ producers = ["crash-test"]
 [spools.inventory]
 path = "spool/inventory"
 producers = ["crash-test"]
+[sources.ubuntu-fixture]
+authority = { vendor = "ubuntu", provenance = ["distro_archive"] }
+trust = "fixture"
 """
 
 

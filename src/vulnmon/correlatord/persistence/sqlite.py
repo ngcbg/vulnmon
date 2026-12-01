@@ -551,7 +551,8 @@ class Store(DeliveryStore):
                     """INSERT INTO decisions(finding_id,job_id,observation_id,applicability,priority,
                        reason,evidence,fingerprint,policy_version) VALUES (?,?,?,?,?,?,?,?,?)""",
                     (finding_id, job_id, item["observation_id"], applicability, priority,
-                     item["reason"], canonical(item["evidence_ids"]), canonical(fingerprint),
+                     item["reason"], canonical(item.get("evidence", item["evidence_ids"])),
+                     canonical(fingerprint),
                      item["policy_version"])).lastrowid
                 if old is None or (old["applicability"], old["priority"]) != (applicability, priority):
                     component = item["component"]

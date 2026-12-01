@@ -173,6 +173,10 @@ class Runner:
                 return
             for key in ("evaluated", "written", "stale_items", "stale_batches"):
                 summary[key] += step.get(key, 0)
+            seconds = step.get("evaluation_seconds", 0.0)
+            summary["evaluation_seconds_total"] += seconds
+            summary["evaluation_seconds_max"] = max(summary["evaluation_seconds_max"], seconds)
+            summary["truncated_batches"] += int(step.get("truncated", False))
             return
         _, spool, entry = action
         try:
@@ -204,6 +208,8 @@ class Runner:
         summary = {"steps": Counter(), "evaluated": 0, "written": 0, "stale_items": 0,
                    "stale_batches": 0, "intake": Counter(), "errors": [],
                    "exported": 0, "export_failed": 0, "reports": [],
+                   "evaluation_seconds_total": 0.0, "evaluation_seconds_max": 0.0,
+                   "truncated_batches": 0,
                    "config_sha256": self.config.sha256}
         stop = "idle"
         steps = 0

@@ -21,6 +21,9 @@ path = "spool/receipts"
 producers = ["notify"]
 [urgency]
 urgent_sources = ["ubuntu-fixture"]
+[sources.ubuntu-fixture]          # the only trusted source; synthetic local input
+authority = { vendor = "ubuntu", provenance = ["distro_archive"] }
+trust = "fixture"
 [delivery]
 path = "spool/delivery"
 routes = { P0 = ["page"], P1 = ["digest"] }
@@ -92,7 +95,7 @@ Every CLI command, including reads, takes the exclusive lock for each bounded un
 - Full snapshots only, scoped by producer and scope, with monotonically increasing revision and immutable snapshot ID. A complete snapshot's component list is the producer's assertion of coverage, not independently verified coverage. Incomplete snapshots are recorded but never activated. Identical retries are idempotent; interrupted staging can be retried with identical input. No inventory generator is included.
 - Component instance IDs are stable within asset and producer/scope; they must not incorporate versions. Source package names are used for Debian package matching when supplied.
 - Advisory source, advisory ID and revision identify an immutable normalized revision. The fixture producer supplies a stable vulnerability ID. Multi-vulnerability advisories, aliases, raw evidence and source checkpoints are deferred.
-- The special source ubuntu-fixture is trusted only as local synthetic input; never grant that authority to remote content. The normalized affected claim asserts all builds in the given release/architecture and version range are affected; absent lower bound means no lower bound, absent fixed version means no known upper bound. Unrecognized sources, unmatched release/origin/architecture, invalid versions and conflicting claims return unknown.
+- A source is trusted only if it is listed in `[sources]` of `core.toml`, and only for builds of its configured distribution vendor (`authority`). `ubuntu-fixture` with `trust = "fixture"` is synthetic local input; never grant that authority to remote content. Versions are compared with `apt_pkg` (python3-apt), falling back to `dpkg --compare-versions`; the comparator and the trust level are recorded in each decision's evidence. The normalized affected claim asserts all builds in the given release/architecture and version range are affected; absent lower bound means no lower bound, absent fixed version means no known upper bound. Unrecognized sources, unmatched release/origin/architecture, invalid versions and conflicting claims return unknown.
 - Manual boundary validation implements the current fixture subset; JSON Schemas describe the wire shape and are not independently executed at runtime. Source-specific semantics and duplicate checks are additional constraints.
 - Policy fixture-policy-v1 is deliberately illustrative, not the approved organizational severity policy. Unknown findings remain visible, and a plausible emergency can receive P0. No SLA clocks or verified closure are implemented.
 - Every spool message is settled by exactly one ingestion receipt (`accepted`, `duplicate`, `superseded` or `rejected`) committed with its effects and job; the message is acknowledged only afterwards. A replay is a no-op; the same message ID with different content, invalid manifests and rejected payloads are quarantined with an alert (`alerts` table, shown by `status`). Late revisions are `superseded`, acknowledged and alerted, not quarantined. Changing an advisory's vulnerability ID or package is rejected.

@@ -42,10 +42,26 @@ class SpoolConfig:
         return SPOOL_KINDS[self.name]
 
 
+PROVENANCE_METHODS = ("distro_archive", "third_party_apt", "upstream_build",
+                      "container_image", "unknown")
+TRUST_LEVELS = ("fixture", "authenticated")
+SOURCE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+@dataclass(frozen=True)
+class SourceConfig:
+    """Step 6 §9: a source is authoritative only for the builds listed here."""
+    name: str
+    vendor: str                 # distribution vendor whose builds it speaks for
+    provenance: frozenset       # build provenance methods it is authoritative for
+    trust: str                  # "fixture": synthetic local input only
+
+
 @dataclass(frozen=True)
 class SchedulerConfig:
     batch_size: int = 100
     budget_seconds: float = 50.0
+    evaluation_budget_seconds: float = 2.0   # per correlation batch (R-14)
     urgent_ratio: int = 8
     normal_ratio: int = 4
     max_wait_normal: float = 300.0
@@ -89,6 +105,7 @@ class CoreConfig:
     sha256: str = ""
     delivery: DeliveryConfig | None = None
     reports: ReportConfig | None = None
+    sources: dict = field(default_factory=dict)   # name -> SourceConfig; unlisted = untrusted
 
 
 def _keys(table, where, required=(), optional=()):
@@ -119,7 +136,8 @@ def _seconds(value, where, low, high):
 
 
 def parse(data, base=Path("."), sha256=""):
-    _keys(data, "config", (), ("spools", "urgency", "scheduler", "delivery", "reports"))
+    _keys(data, "config", (), ("spools", "urgency", "scheduler", "delivery", "reports",
+                               "sources"))
     spools = {}
     spool_tables = data.get("spools", {})
     _keys(spool_tables, "spools", (), tuple(SPOOL_KINDS))
@@ -156,7 +174,8 @@ def parse(data, base=Path("."), sha256=""):
         jewels.add((item["ecosystem"], item["package"]))
     sched = data.get("scheduler", {})
     _keys(sched, "scheduler", (), ("batch_size", "budget_seconds", "urgent_ratio",
-                                   "normal_ratio", "max_wait_seconds"))
+                                   "normal_ratio", "max_wait_seconds",
+                                   "evaluation_budget_seconds"))
     waits = sched.get("max_wait_seconds", {})
     _keys(waits, "scheduler.max_wait_seconds", (), ("normal", "bulk"))
     defaults = SchedulerConfig()
@@ -164,6 +183,9 @@ def parse(data, base=Path("."), sha256=""):
         batch_size=_int(sched.get("batch_size", defaults.batch_size), "scheduler.batch_size", 1, 500),
         budget_seconds=_seconds(sched.get("budget_seconds", defaults.budget_seconds),
                                 "scheduler.budget_seconds", 1, 3600),
+        evaluation_budget_seconds=_seconds(
+            sched.get("evaluation_budget_seconds", defaults.evaluation_budget_seconds),
+            "scheduler.evaluation_budget_seconds", 0.01, 60),
         urgent_ratio=_int(sched.get("urgent_ratio", defaults.urgent_ratio),
                           "scheduler.urgent_ratio", 1, 1000),
         normal_ratio=_int(sched.get("normal_ratio", defaults.normal_ratio),
@@ -175,7 +197,31 @@ def parse(data, base=Path("."), sha256=""):
     return CoreConfig(spools, _strings(urgency.get("urgent_sources", []), "urgency.urgent_sources"),
                       frozenset(jewels), scheduler, sha256,
                       _delivery(data["delivery"], base) if "delivery" in data else None,
-                      _reports(data["reports"], base) if "reports" in data else None)
+                      _reports(data["reports"], base) if "reports" in data else None,
+                      _sources(data.get("sources", {})))
+
+
+def _sources(tables):
+    _keys(tables, "sources", (), tuple(tables))
+    result = {}
+    for name, table in tables.items():
+        where = f"sources.{name}"
+        if not SOURCE_NAME.fullmatch(name):
+            raise ConfigError(f"{where}: invalid source name")
+        _keys(table, where, ("authority", "trust"))
+        authority = table["authority"]
+        _keys(authority, f"{where}.authority", ("vendor", "provenance"))
+        vendor = authority["vendor"]
+        if not isinstance(vendor, str) or not vendor.strip():
+            raise ConfigError(f"{where}.authority.vendor must be a non-empty string")
+        provenance = _strings(authority["provenance"], f"{where}.authority.provenance")
+        if not provenance or not provenance <= set(PROVENANCE_METHODS) or "unknown" in provenance:
+            raise ConfigError(f"{where}.authority.provenance: non-empty subset of "
+                              f"{[m for m in PROVENANCE_METHODS if m != 'unknown']}")
+        if table["trust"] not in TRUST_LEVELS:
+            raise ConfigError(f"{where}.trust must be one of {TRUST_LEVELS}")
+        result[name] = SourceConfig(name, vendor, provenance, table["trust"])
+    return result
 
 
 def _path(value, where, base):

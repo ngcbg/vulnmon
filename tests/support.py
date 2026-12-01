@@ -54,6 +54,9 @@ class CoreTestCase(unittest.TestCase):
     urgency = {"urgent_sources": [], "crown_jewels": []}
     scheduler = {}
     extra_config = {}      # e.g. {"delivery": {...}, "reports": {...}}
+    sources = {"ubuntu-fixture": {"authority": {"vendor": "ubuntu",
+                                                "provenance": ["distro_archive"]},
+                                  "trust": "fixture"}}
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -66,6 +69,7 @@ class CoreTestCase(unittest.TestCase):
                        for name in core_config.SPOOL_KINDS},
             "urgency": copy.deepcopy(self.urgency),
             "scheduler": copy.deepcopy(self.scheduler),
+            "sources": copy.deepcopy(self.sources),
             **copy.deepcopy(self.extra_config)}, self.dir)
         self.spools = {}
         for name, spool_config in self.config.spools.items():

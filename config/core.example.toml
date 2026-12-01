@@ -26,12 +26,19 @@ crown_jewels = [
     { ecosystem = "deb", package = "example-runtime" },
 ]
 
+# Step 6 §9: only listed sources are authoritative, and only for builds of
+# their distribution vendor and provenance methods. Unlisted sources: unknown.
+[sources.ubuntu-fixture]
+authority = { vendor = "ubuntu", provenance = ["distro_archive"] }
+trust = "fixture"         # "fixture": synthetic local input only; "authenticated" later
+
 [scheduler]
 batch_size = 100          # correlation items per batch (1-500)
 budget_seconds = 50       # per invocation; runs on a 1-minute timer
 urgent_ratio = 8          # after 8 urgent steps in a row, serve one lower step
 normal_ratio = 4          # after 4 normal steps in a row, serve one bulk step
 max_wait_seconds = { normal = 300, bulk = 1800 }
+evaluation_budget_seconds = 2   # per correlation batch; the evaluated prefix is committed
 
 # Step 5 (docs/design/step5-delivery-reporting.md). Optional: without [delivery]
 # events are report-only; without [reports] no snapshots are exported.
