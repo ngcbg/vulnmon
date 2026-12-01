@@ -3,7 +3,7 @@ import unittest
 from unittest import mock
 
 from vulnmon.common.contracts import canonical
-from vulnmon.common.spool import claim_stem, make_manifest
+from vulnmon.common.spool import claim_base, claim_stem, make_manifest
 from vulnmon.correlatord.config import INTELLIGENCE, INVENTORY
 from vulnmon.correlatord.intake import Intake
 
@@ -181,7 +181,7 @@ class InventoryIntakeTests(CoreTestCase):
         self.runner().run(budget_seconds=60, max_steps=2)     # inv-2 is staging
         other = Intake(self.store, self.core, self.config, spools=self.spools)
         (claim,) = self.spools[INVENTORY].claims()      # inv-2, in flight
-        other.skip.add((INVENTORY, claim.name))
+        other.skip.add((INVENTORY, claim_base(claim.name)))
         self.publish_inventory(inventory(3), message_id="inv-3")
         Runner = type(self.runner())
         Runner(self.core, other, self.config, clock=self.clock).run(budget_seconds=60)

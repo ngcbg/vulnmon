@@ -27,6 +27,7 @@ class MessageMeta:
     kind: str
     producer: str
     content_sha256: str
+    raw_sha256: str | None = None   # exact accepted bytes (archive name); v2.1
 
 
 class Persistence(Protocol):

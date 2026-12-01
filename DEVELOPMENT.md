@@ -56,7 +56,7 @@ The synthetic fixture describes an affected fictional Ubuntu package with a prov
 | DB-04 | WAL/FULL, foreign keys, timeout, paginated output | Concurrent bounded read-only transactions, checkpoint metrics, independent watchdog, backup/restore |
 | DB-05 | Explicit domain persistence interface; ordered transactional migrations applied only by `init` | Alternative backend |
 
-Every CLI command, including reads, takes the exclusive lock for each bounded unit of work. Between units it closes the connection and releases the lock, so a long ingestion or correlation run lets other core invocations interleave. Lock contention is retried for up to 5 seconds, then reported as an explicit, retryable `LockTimeout`. Reads still open the live database. That is interim: step 4 replaces them with exported snapshots. Do not run this on shared filesystems, and do not access the database with external writers.
+Every CLI command, including reads, takes the exclusive lock for each bounded unit of work. Between units it closes the connection and releases the lock, so a long ingestion or correlation run lets other core invocations interleave. Lock contention is retried for up to 5 seconds, then reported as an explicit, retryable `LockTimeout`. Reads still open the live database. That is interim: step 5 replaces them with exported report snapshots. Do not run this on shared filesystems, and do not access the database with external writers.
 
 `vulnctl init` creates or migrates the database. Every other command refuses a schema version that does not match the code.
 
@@ -71,11 +71,11 @@ Every CLI command, including reads, takes the exclusive lock for each bounded un
 - Every spool message is settled by exactly one ingestion receipt (`accepted`, `duplicate`, `superseded` or `rejected`) committed with its effects and job; the message is acknowledged only afterwards. A replay is a no-op; the same message ID with different content, invalid manifests and rejected payloads are quarantined with an alert (`alerts` table, shown by `status`). Late revisions are `superseded`, acknowledged and alerted, not quarantined. Changing an advisory's vulnerability ID or package is rejected.
 - A new advisory head enqueues an `advisory` job over its package (coalesced into an unstarted job for the same target); an activation enqueues a `generation` job over that generation and supersedes the replaced generation's job; `enqueue-reconcile` queues the daily full pass. Each candidate carries a dependency fingerprint; a commit writes items in order up to the first whose fingerprint changed and leaves the cursor before it, so the job re-reads it against current inputs. Unrelated inputs never discard work. The former global epoch survives only as an audit `input_seq`.
 - A finding is `stale` when its latest decision's fingerprint no longer matches current inputs. Stale findings remain visible, never silently disappear or become verified closed. Removal/disposition, retention and source precedence are deferred.
-- Decisions and outbox events commit with finding updates; an interrupted batch rolls back with its cursor. A job whose evaluation fails 5 times becomes `failed` with an alert. The outbox is append-only until delivery semantics are designed (step 4). No claim of exactly-once external delivery.
+- Decisions and outbox events commit with finding updates; an interrupted batch rolls back with its cursor. A job whose evaluation fails 5 times becomes `failed` with an alert. The outbox is append-only until delivery is implemented (step 5). No claim of exactly-once external delivery.
 
-## Spool protocol (v0.3 reconciliation, steps 1 and 4)
+## Spool protocol (v0.3 reconciliation, steps 1, 4 and 4.1)
 
-`vulnmon.common.spool` implements the durable filesystem hand-off of architecture v0.3 §9.3. Protocol v2 (step 4) replaces the v1 hard-link acknowledgement, which failed across UIDs under `protected_hardlinks`. The consumer now claims by `rename()` and archives a consumer-owned copy of the accepted bytes. The exact behaviour is specified in [contracts/protocol.md](contracts/protocol.md) and the envelope in [contracts/manifest.schema.json](contracts/manifest.schema.json). It covers:
+`vulnmon.common.spool` implements the durable filesystem hand-off of architecture v0.3 §9.3. Protocol v2 (step 4) replaces the v1 hard-link acknowledgement, which failed across UIDs under `protected_hardlinks`. The consumer now claims by `rename()`. Since v2.1 (step 4.1, review R-10/R-11) its first read writes a durable consumer-owned copy of the bytes and drops the producer's inode before validation and commit, and that copy is archived by hard link, named by the hash of the exact bytes, which the ingestion receipt also records. The exact behaviour is specified in [contracts/protocol.md](contracts/protocol.md) and the envelope in [contracts/manifest.schema.json](contracts/manifest.schema.json). It covers:
 
 - no-clobber publication with file and directory sync;
 - idempotent retries;
@@ -86,9 +86,9 @@ Every CLI command, including reads, takes the exclusive lock for each bounded un
 - quarantine bounded by files and bytes, with maintenance;
 - advisory quotas with an urgent reserve.
 
-`tests/test_spool.py` injects crashes and `ENOSPC` at every protocol step. `tests/test_crash.py` repeats the key points with real `SIGKILL`, and `tests/test_crossuid.py` uses separate UIDs. The delivery receipt payload contract is `vulnmon.common.receipts` ([contracts/receipt.schema.json](contracts/receipt.schema.json)).
+`tests/test_spool.py` injects crashes and `ENOSPC` at every protocol step. `tests/test_crash.py` repeats the key points with real `SIGKILL`, and `tests/test_crossuid.py` uses separate UIDs (a required CI job, `crossuid`; with `VULNMON_CROSSUID=1` an unmet prerequisite fails instead of skipping). The delivery receipt payload contract is `vulnmon.common.receipts` ([contracts/receipt.schema.json](contracts/receipt.schema.json)).
 
-Since step 3 the core consumes the intelligence and inventory spools (`vulnmon.correlatord.intake`). Delivery export and receipt import follow in step 4.
+Since step 3 the core consumes the intelligence and inventory spools (`vulnmon.correlatord.intake`). Delivery export and receipt import follow in step 5.
 
 ## Next increments (v0.3 reconciliation)
 
@@ -98,6 +98,7 @@ Done:
 - **Step 2:** per-unit writer lock and migrations.
 - **Step 3:** targeted jobs, work classes, spool intake with receipts.
 - **Step 4:** spool protocol v2, covering external review items R-01–R-04, R-08 and R-09.
+- **Step 4.1:** consumer-owned evidence before commit, verified and synced archives, mandatory cross-UID CI (review 02: R-10, R-11, R-17).
 
 Next:
 1. **Step 5: delivery and reporting.** The outbox is exported to a delivery spool. A stub notify worker with a fake provider publishes delivery receipts, which the core imports. Report snapshots are exported, so `vulnctl` and the watchdog stop opening the live database.

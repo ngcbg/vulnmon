@@ -1,4 +1,4 @@
-"""Durable filesystem spool, protocol v2: one producer direction, one consumer.
+"""Durable filesystem spool, protocol v2.1: one producer direction, one consumer.
 
 Layout (all on one filesystem; ownership and modes in contracts/protocol.md)::
 
@@ -10,9 +10,11 @@ Layout (all on one filesystem; ownership and modes in contracts/protocol.md)::
 
 The producer publishes by ``link()`` of its own file (no clobber). The consumer
 claims by ``rename()`` into ``claim/`` (never a hard link of a producer file,
-which ``fs.protected_hardlinks`` refuses across UIDs), validates a private
-in-memory copy, commits, then archives a NEW consumer-owned file holding those
-private bytes. Every operation works relative to directory file descriptors
+which ``fs.protected_hardlinks`` refuses across UIDs). On the first read it
+writes a durable consumer-owned copy of the bytes (``.private``) and drops the
+producer's inode, so accepted evidence never depends on a producer-owned file
+(v2.1). It validates that copy, the caller commits, and the copy is archived
+by hard link into ``done/``. Every operation works relative to directory file descriptors
 opened without following symlinks. Consumers MUST deduplicate by
 ``(message_id, content_sha256)`` in their own committed state.
 """
@@ -33,7 +35,7 @@ from vulnmon.common.contracts import (
 )
 
 SCHEMA_VERSION = 1            # manifest envelope version (unchanged by protocol v2)
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = "2.1"
 SUBDIRS = ("tmp", "new", "claim", "done", "quarantine")
 CONSUMER_DIRS = frozenset({"claim", "done", "quarantine"})
 PRODUCER_DIRS = frozenset({"tmp"})
@@ -48,8 +50,9 @@ KIND = re.compile(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 SUFFIX = ".json"
 CLAIM_SUFFIX = ".claim"
+PRIVATE_SUFFIX = ".private"
 REASON_SUFFIX = ".reason.json"
-INVALID_PREFIX = "invalid-"
+INVALID_PREFIX = "_invalid-"   # MESSAGE_ID cannot start with "_"
 
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
@@ -107,7 +110,7 @@ class Entry:
 
 @dataclass(frozen=True)
 class Message:
-    name: str                 # claim name in claim/
+    name: str                 # consumer-owned private claim name in claim/
     message_id: str
     kind: str
     producer: str
@@ -181,11 +184,26 @@ def _name_hash(name):
 
 
 def claim_stem(name):
-    """Message ID (or ``invalid-<hash>``) encoded in a claim name, else None."""
+    """Message ID (or ``_invalid-<hash>``) encoded in a claim or private name, else None."""
     parts = name.rsplit(".", 3)
-    if len(parts) != 4 or "." + parts[3] != CLAIM_SUFFIX:
+    if len(parts) != 4 or "." + parts[3] not in (CLAIM_SUFFIX, PRIVATE_SUFFIX):
         return None
     return parts[0]
+
+
+def claim_base(name):
+    """Stable key of one claim across privatization (``.claim`` -> ``.private``)."""
+    for suffix in (CLAIM_SUFFIX, PRIVATE_SUFFIX):
+        if claim_stem(name) is not None and name.endswith(suffix):
+            return name[:-len(suffix)]
+    return name
+
+
+def _private_name(name):
+    """``<base>.claim`` -> ``<base>.private``; None for any other name."""
+    if claim_stem(name) is None or not name.endswith(CLAIM_SUFFIX):
+        return None
+    return name[:-len(CLAIM_SUFFIX)] + PRIVATE_SUFFIX
 
 
 class Spool:
@@ -267,8 +285,12 @@ class Spool:
 
     # -- reading -----------------------------------------------------------
 
-    def _read_at(self, dirfd, name):
-        """Read a bounded private copy of a regular file; returns (bytes, stat)."""
+    def _read_at(self, dirfd, name, *, own=False):
+        """Read a bounded private copy of a regular file; returns (bytes, stat).
+
+        ``own``: the file must be this identity's (private claims, archives)
+        instead of a configured producer's.
+        """
         try:
             fd = os.open(name, _READ_FLAGS, dir_fd=dirfd)
         except OSError as exc:
@@ -282,7 +304,10 @@ class Spool:
             if st.st_nlink > 2:
                 # 1 = normal; 2 = producer has not yet unlinked its tmp/ name.
                 raise InvalidMessage("entry has unexpected hard links")
-            if self.expected_uids is not None and st.st_uid not in self.expected_uids:
+            if own:
+                if st.st_uid != os.geteuid():
+                    raise InvalidMessage(f"private file owned by unexpected uid {st.st_uid}")
+            elif self.expected_uids is not None and st.st_uid not in self.expected_uids:
                 raise InvalidMessage(f"entry owned by unexpected uid {st.st_uid}")
             if st.st_size > self.max_message_bytes:
                 raise InvalidMessage("entry exceeds message size limit")
@@ -351,9 +376,12 @@ class Spool:
         """Oldest-first claimed entries in claim/ (in flight or left by a crash)."""
         with ExitStack() as stack:
             (claim,) = self._dirs(stack, "claim")
-            found, _ = self._oldest(claim, limit)
+            found, _ = self._oldest(claim, limit, lambda n: not n.startswith("."))
+        names = {name for name, _ in found}
         result = []
         for name, st in found:
+            if _private_name(name) in names:
+                continue   # interrupted privatization: the private copy is the claim
             stem = claim_stem(name)
             valid = stem is not None and not stem.startswith(INVALID_PREFIX) \
                 and MESSAGE_ID.fullmatch(stem) is not None
@@ -386,14 +414,36 @@ class Spool:
                      not stem.startswith(INVALID_PREFIX), claimed=True)
 
     def read(self, entry, *, kinds=None, producers=None):
-        """Validate a CLAIMED entry and return an immutable in-memory private copy."""
+        """Privatize and validate a CLAIMED entry (protocol v2.1).
+
+        For a ``.claim`` entry (the producer's inode) the bounded read is first
+        made durable as a consumer-owned ``.private`` file and the producer's
+        inode is unlinked, BEFORE validation and before any commit. Returns a
+        Message named after the private file, holding exactly its bytes. An
+        entry failing the bounded read (type, links, owner, size) raises
+        InvalidMessage and stays as it is; any later InvalidMessage leaves the
+        private copy, which ``quarantine(entry)`` then moves.
+        """
         name = entry.name if isinstance(entry, Entry) else entry
         stem = claim_stem(name)
         if stem is None or stem.startswith(INVALID_PREFIX) or not MESSAGE_ID.fullmatch(stem):
             raise InvalidMessage("invalid entry name")
         with ExitStack() as stack:
             (claim,) = self._dirs(stack, "claim")
-            raw, st = self._read_at(claim, name)
+            private = _private_name(name)
+            if private is None:   # a private claim; drop any leftover producer inode
+                raw, st = self._read_at(claim, name, own=True)
+                private = name
+                self._unlink_synced(claim, name[:-len(PRIVATE_SUFFIX)] + CLAIM_SUFFIX)
+            else:
+                try:
+                    raw, st = self._read_at(claim, private, own=True)
+                except FileNotFoundError:
+                    raw, st = self._read_at(claim, name)
+                    raw, st = self._privatize(claim, name, private, raw, st)
+                else:   # interrupted privatization: drop the producer's inode now
+                    self._unlink_synced(claim, name)
+        name = private
         manifest = self._parse(raw)
         if stem != manifest["message_id"]:
             raise InvalidMessage("entry name does not match message_id")
@@ -404,6 +454,53 @@ class Spool:
         return Message(name, manifest["message_id"], manifest["kind"], manifest["producer"],
                        manifest["created_at"], manifest["content_sha256"], manifest["payload"],
                        hashlib.sha256(raw).hexdigest(), len(raw), st.st_mtime_ns, raw)
+
+    def _privatize(self, claim, name, private, raw, st):
+        """Durably publish ``raw`` as consumer-owned ``private``; drop the producer inode.
+
+        No-clobber ``link()``: if a concurrent consumer privatized first, its
+        copy wins and is returned. The private file keeps the publication mtime,
+        so queue age and oldest-first order are unchanged.
+        """
+        tmpname = f".{private}.{secrets.token_hex(4)}.tmp"
+        fd = os.open(tmpname, _CREATE_FLAGS, 0o640, dir_fd=claim)
+        try:
+            try:
+                view = memoryview(raw)
+                while view:
+                    view = view[os.write(fd, view):]
+                os.utime(fd, ns=(st.st_atime_ns, st.st_mtime_ns))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            self._fault("privatize.written")
+            try:
+                os.link(tmpname, private, src_dir_fd=claim, dst_dir_fd=claim,
+                        follow_symlinks=False)
+                won = True
+            except FileExistsError:
+                won = False
+        finally:
+            try:
+                os.unlink(tmpname, dir_fd=claim)
+            except FileNotFoundError:
+                pass
+        os.fsync(claim)
+        self._fault("privatize.linked")
+        if not won:
+            raw, st = self._read_at(claim, private, own=True)
+        self._unlink_synced(claim, name, "privatize.claim_unlinked")
+        return raw, os.stat(private, dir_fd=claim, follow_symlinks=False)
+
+    def _unlink_synced(self, dirfd, name, point=None):
+        try:
+            os.unlink(name, dir_fd=dirfd)
+        except FileNotFoundError:
+            return False
+        if point:
+            self._fault(point)
+        os.fsync(dirfd)
+        return True
 
     # -- publication -------------------------------------------------------
 
@@ -500,52 +597,41 @@ class Spool:
     def archive(self, message):
         """Archive a consumed message AFTER the consumer committed its effects.
 
-        Writes the private bytes that were validated into a NEW consumer-owned
-        file ``done/<id>.<sha16>.json``, then removes the claim. Idempotent:
-        an existing archive name means an earlier attempt completed that part.
+        Hard-links the consumer-owned private file to ``done/<id>.<raw16>.json``
+        (named by the hash of the exact accepted bytes). An existing archive
+        counts only if its bytes hash to ``message.raw_sha256``; otherwise
+        SpoolConflict and the private claim stays. ``done/`` is synced on every
+        path before the claim is removed. Returns False if the claim was already
+        gone (completed by an earlier or concurrent attempt).
         """
-        archive = f"{message.message_id}.{message.content_sha256[:16]}{SUFFIX}"
+        if not message.name.endswith(PRIVATE_SUFFIX):
+            raise ValueError("archive() takes a Message returned by read()")
+        archive = f"{message.message_id}.{message.raw_sha256[:16]}{SUFFIX}"
         with ExitStack() as stack:
             done, claim = self._dirs(stack, "done", "claim")
             try:
-                os.stat(archive, dir_fd=done, follow_symlinks=False)
-            except FileNotFoundError:
-                tmpname = f".{message.message_id}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
-                fd = os.open(tmpname, _CREATE_FLAGS, 0o640, dir_fd=done)
+                os.link(message.name, archive, src_dir_fd=claim, dst_dir_fd=done,
+                        follow_symlinks=False)
+            except FileExistsError:
                 try:
-                    try:
-                        view = memoryview(message.raw)
-                        while view:
-                            view = view[os.write(fd, view):]
-                        os.fsync(fd)
-                    finally:
-                        os.close(fd)
-                    self._fault("archive.written")
-                    try:
-                        os.link(tmpname, archive, src_dir_fd=done, dst_dir_fd=done,
-                                follow_symlinks=False)
-                    except FileExistsError:
-                        pass
-                finally:
-                    try:
-                        os.unlink(tmpname, dir_fd=done)
-                    except FileNotFoundError:
-                        pass
-                self._fault("archive.linked")
-                os.fsync(done)
-            try:
-                os.unlink(message.name, dir_fd=claim)
+                    existing, _ = self._read_at(done, archive, own=True)
+                except InvalidMessage as exc:
+                    raise SpoolConflict(f"archive {archive} is not a valid archive: {exc}") from exc
+                if hashlib.sha256(existing).hexdigest() != message.raw_sha256:
+                    raise SpoolConflict(f"archive {archive} holds different bytes")
             except FileNotFoundError:
-                return False
-            self._fault("archive.claim_unlinked")
-            os.fsync(claim)
-        return True
+                pass   # private copy already archived and removed by an earlier attempt
+            self._fault("archive.linked")
+            os.fsync(done)
+            self._fault("archive.dir_synced")
+            return self._unlink_synced(claim, message.name, "archive.claim_unlinked")
 
     def quarantine(self, entry, reason, private_sha256=None):
         """Move a CLAIMED entry (any file type) into quarantine/ with a reason record.
 
-        Quarantined entries may still be the producer's inode: forensic material,
-        never authoritative. Limits count entries, reason records and bytes.
+        Given a ``.claim`` name whose private copy exists, the private copy is
+        quarantined. Only entries that failed the bounded read are still the
+        producer's inode. Limits count entries, reason records and bytes.
         """
         name = entry.name if isinstance(entry, (Entry, Message)) else entry
         if "/" in name or name in (".", ".."):
@@ -558,6 +644,14 @@ class Spool:
                             "quarantined_at": utc_now()}).encode("ascii") + b"\n"
         with ExitStack() as stack:
             claim, quarantine = self._dirs(stack, "claim", "quarantine")
+            leftover = None
+            private = _private_name(name)
+            if private is not None:
+                try:
+                    os.stat(private, dir_fd=claim, follow_symlinks=False)
+                    name, leftover = private, name   # quarantine the consumer-owned copy
+                except FileNotFoundError:
+                    pass
             try:
                 size = os.stat(name, dir_fd=claim, follow_symlinks=False).st_size
             except FileNotFoundError:
@@ -571,6 +665,11 @@ class Spool:
             self._write_reason(quarantine, target, record)
             self._fault("quarantine.reason_written")
             os.fsync(quarantine)
+            if leftover is not None:
+                try:
+                    os.unlink(leftover, dir_fd=claim)
+                except FileNotFoundError:
+                    pass
             os.fsync(claim)
         return target
 
@@ -589,12 +688,14 @@ class Spool:
     # -- maintenance and health -------------------------------------------
 
     @staticmethod
-    def _usage(dirfd, exclude_reasons=False):
+    def _usage(dirfd, exclude_reasons=False, exclude_hidden=False):
         files = total = 0
         with os.scandir(dirfd) as it:
             for item in it:
                 if exclude_reasons and item.name.endswith(REASON_SUFFIX):
                     continue
+                if exclude_hidden and item.name.startswith("."):
+                    continue   # interrupted privatization temp files (maintain() removes)
                 try:
                     total += item.stat(follow_symlinks=False).st_size
                 except FileNotFoundError:
@@ -603,11 +704,12 @@ class Spool:
         return files, total
 
     def maintain(self, orphan_grace_seconds=DEFAULT_ORPHAN_GRACE_SECONDS):
-        """Consumer-side recovery of interrupted quarantine and archive operations."""
+        """Consumer-side recovery of interrupted quarantine, archive and privatize steps."""
         cutoff = time.time_ns() - int(orphan_grace_seconds * 1e9)
-        result = {"reasons_added": 0, "orphan_reasons_removed": 0, "archive_tmp_removed": 0}
+        result = {"reasons_added": 0, "orphan_reasons_removed": 0, "archive_tmp_removed": 0,
+                  "claim_tmp_removed": 0}
         with ExitStack() as stack:
-            done, quarantine = self._dirs(stack, "done", "quarantine")
+            done, quarantine, claim = self._dirs(stack, "done", "quarantine", "claim")
             with os.scandir(quarantine) as it:
                 names = {item.name: item for item in it}
             for name, item in names.items():
@@ -627,8 +729,9 @@ class Spool:
                     result["reasons_added"] += 1
             if result["reasons_added"] or result["orphan_reasons_removed"]:
                 os.fsync(quarantine)
-            result["archive_tmp_removed"] = self._prune_fd(
-                done, cutoff, lambda n: n.startswith(".") and n.endswith(".tmp"))
+            tmp = lambda n: n.startswith(".") and n.endswith(".tmp")   # noqa: E731
+            result["archive_tmp_removed"] = self._prune_fd(done, cutoff, tmp)
+            result["claim_tmp_removed"] = self._prune_fd(claim, cutoff, tmp)
         return result
 
     def stats(self):
@@ -647,7 +750,7 @@ class Spool:
                             files += 1
                             total += st.st_size
                         oldest = st.st_mtime_ns if oldest is None else min(oldest, st.st_mtime_ns)
-            claimed, _ = self._usage(claim)
+            claimed, _ = self._usage(claim, exclude_hidden=True)
             quarantined, _ = self._usage(quarantine, exclude_reasons=True)
             _, quarantine_bytes = self._usage(quarantine)
         age = None if oldest is None else max(0.0, (now - oldest) / 1e9)

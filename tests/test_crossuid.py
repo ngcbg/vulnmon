@@ -1,8 +1,10 @@
-"""Producer and consumer under separate UIDs (review R-01, R-02, R-08).
+"""Producer and consumer under separate UIDs (reviews R-01, R-02, R-08, R-11, R-17).
 
-Runs only as root with VULNMON_CROSSUID=1, inside the throwaway container of
-contrib/dev/test-crossuid.sh: it creates system users and a layout following
-contracts/protocol.md, then drives each side as its own process via runuser.
+Runs only with VULNMON_CROSSUID=1, as root inside the throwaway container of
+contrib/dev/test-crossuid.sh (also a required CI job): it creates system users
+and a layout following contracts/protocol.md, then drives each side as its own
+process via runuser. With VULNMON_CROSSUID=1 a missing prerequisite FAILS the
+suite instead of skipping it, so the CI gate cannot pass vacuously.
 """
 import json
 import os
@@ -16,20 +18,24 @@ import unittest
 SRC = Path(__file__).parents[1] / "src"
 FIXTURES = Path(__file__).parent / "fixtures"
 PRODUCER, CONSUMER, GROUP = "vmprod", "vmcons", "vmprodg"
-ENABLED = (os.geteuid() == 0 and os.environ.get("VULNMON_CROSSUID") == "1"
-           and shutil.which("runuser") is not None)
+REQUESTED = os.environ.get("VULNMON_CROSSUID") == "1"
 
 
 def sh(*cmd, check=True):
     return subprocess.run(cmd, check=check, capture_output=True, text=True)
 
 
-@unittest.skipUnless(ENABLED, "needs root, runuser and VULNMON_CROSSUID=1 (container only)")
+@unittest.skipUnless(REQUESTED, "set VULNMON_CROSSUID=1 (contrib/dev/test-crossuid.sh, CI)")
 class CrossUidTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # Requested explicitly: an unmet prerequisite is a failure, never a skip.
+        if os.geteuid() != 0:
+            raise AssertionError("VULNMON_CROSSUID=1 requires root (test setup only)")
+        if shutil.which("runuser") is None:
+            raise AssertionError("VULNMON_CROSSUID=1 requires runuser")
         if Path("/proc/sys/fs/protected_hardlinks").read_text().strip() != "1":
-            raise unittest.SkipTest("fs.protected_hardlinks must be 1 for this test")
+            raise AssertionError("fs.protected_hardlinks must be 1 for this test")
         if sh("getent", "group", GROUP, check=False).returncode != 0:
             sh("groupadd", GROUP)
         for user, opts in ((PRODUCER, ["-g", GROUP]), (CONSUMER, ["-G", GROUP])):
@@ -156,7 +162,43 @@ class CrossUidTests(unittest.TestCase):
         out = self.as_user(CONSUMER, "-m", "vulnmon.correlatord.cli", "--db", str(self.db),
                            "--config", str(self.config), "run")
         self.assertEqual(json.loads(out.stdout)["intake"], {"intelligence:quarantined": 1})
-        self.assertEqual(len(os.listdir(self.layout["intelligence"] / "quarantine")), 2)
+        quarantine = self.layout["intelligence"] / "quarantine"
+        self.assertEqual(len(os.listdir(quarantine)), 2)
+        self.assertEqual(os.listdir(self.layout["intelligence"] / "claim"), [])
+        # v2.1: the quarantined bytes are the consumer's private copy, not the producer inode.
+        cons = pwd.getpwnam(CONSUMER).pw_uid
+        self.assertTrue(all((quarantine / n).stat().st_uid == cons for n in os.listdir(quarantine)))
+
+    def test_producer_descriptor_cannot_change_accepted_bytes(self):
+        """Review R-11 across UIDs: mutation through a retained descriptor after the read."""
+        published = self.ingest("advisory", "advisory.json")
+        base = self.layout["intelligence"]
+        path = base / "new" / (published["message_id"] + ".json")
+        original = path.read_bytes()
+        producer = subprocess.Popen(
+            ["runuser", "-u", PRODUCER, "--", "python3", "-c",
+             "import os, sys\n"
+             f"f = open({str(path)!r}, 'r+b')\n"
+             "print('ready', flush=True)\n"
+             "sys.stdin.readline()\n"
+             "f.seek(0); f.write(b'XXXX'); f.flush(); os.fsync(f.fileno())\n"
+             "print(os.fstat(f.fileno()).st_nlink, flush=True)\n"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd="/")
+        self.addCleanup(producer.kill)
+        self.assertEqual(producer.stdout.readline().strip(), "ready")
+        # Consumer claims and reads (privatizes), then "crashes" before commit/archive.
+        self.py(CONSUMER, "from vulnmon.common.spool import Spool; "
+                          f"s = Spool({str(base)!r}); [s.read(s.claim(e)) for e in s.scan()]")
+        producer.stdin.write("go\n")
+        producer.stdin.flush()
+        self.assertEqual(producer.stdout.readline().strip(), "0")   # unlinked everywhere
+        producer.wait(timeout=10)
+        out = self.as_user(CONSUMER, "-m", "vulnmon.correlatord.cli", "--db", str(self.db),
+                           "--config", str(self.config), "run")
+        self.assertEqual(json.loads(out.stdout)["intake"], {"intelligence:accepted": 1})
+        (archived,) = os.listdir(base / "done")
+        self.assertEqual((base / "done" / archived).read_bytes(), original)
+        self.assertEqual(os.listdir(base / "claim"), [])
 
 
 if __name__ == "__main__":

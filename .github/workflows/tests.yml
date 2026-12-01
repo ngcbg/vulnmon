@@ -46,3 +46,20 @@ jobs:
           grep -q '"applicability": "affected"' "$tmp/findings.json"
           vulnctl events
           vulnctl status
+
+  # Required gate (review R-17): the separate-UID spool tests. They run as distinct
+  # unprivileged users in the Ubuntu 24.04 dev container; VULNMON_CROSSUID=1 turns
+  # any unmet prerequisite into a failure, so this job cannot pass by skipping.
+  crossuid:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Host hard-link protection
+        run: test "$(cat /proc/sys/fs/protected_hardlinks)" = 1
+      - name: Separate-UID spool tests
+        env:
+          CONTAINER_ENGINE: docker
+        run: contrib/dev/test-crossuid.sh
