@@ -4,6 +4,7 @@ This tests process-crash recovery, not power-loss durability; that is
 validated separately on the target VM/storage stack.
 """
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -79,7 +80,7 @@ class CrashRecoveryTests(unittest.TestCase):
         quarantined = quarantined or {}
         with store.unit() as db:
             receipts = [dict(r) for r in db.execute(
-                "SELECT spool,message_id,result FROM ingestion_receipts ORDER BY id")]
+                "SELECT spool,message_id,result,raw_sha256 FROM ingestion_receipts ORDER BY id")]
             observations = db.execute("SELECT COUNT(*) FROM observations").fetchone()[0]
             advisories = db.execute("SELECT COUNT(*) FROM advisory_revisions").fetchone()[0]
             jobs = db.execute("SELECT COUNT(*) FROM correlation_jobs").fetchone()[0]
@@ -96,6 +97,10 @@ class CrashRecoveryTests(unittest.TestCase):
             self.assertEqual(len(done), 1, name)
             archived = (Path(spool.root) / "done" / done[0]).read_bytes()
             self.assertEqual(json.loads(archived)["payload"], self.payloads[name])
+            # The receipt names the exact accepted bytes, which are the archived bytes.
+            (receipt,) = [r for r in receipts if r["spool"] == name]
+            self.assertEqual(hashlib.sha256(archived).hexdigest(), receipt["raw_sha256"])
+            self.assertEqual(done[0], f"{receipt['message_id']}.{receipt['raw_sha256'][:16]}.json")
 
     def test_publication_crashes(self):
         for point in ("publish.tmp_synced", "publish.linked", "publish.dir_synced"):
@@ -107,8 +112,9 @@ class CrashRecoveryTests(unittest.TestCase):
                 self.assert_converged(self.recover())
 
     def test_consumer_crashes(self):
-        points = ("claim.renamed", "stage.committed", "core.committed", "archive.written",
-                  "archive.linked", "archive.claim_unlinked")
+        points = ("claim.renamed", "privatize.written", "privatize.linked",
+                  "privatize.claim_unlinked", "stage.committed", "core.committed",
+                  "archive.linked", "archive.dir_synced", "archive.claim_unlinked")
         for point in points:
             with self.subTest(point=point):
                 self.setUp()

@@ -1,6 +1,6 @@
 # Step 4.1 design note: consumer-owned evidence, archive durability and the cross-UID CI gate
 
-**Status:** draft for owner review (2026-12-01). No code yet.
+**Status:** approved by the owner on 2026-12-01, including both §12 proposals (privatize everything that passes the bounded read; add `raw_sha256` to the receipt). Implemented on `feature/spool-evidence`; §13 lists the implementation notes.
 **Addresses:** implementation review 02 (`VULNMON-IMPLEMENTATION-REVIEW-02.md`, reviewing `b7286f6`): R-10, R-11, R-17, the `invalid-` prefix collision (§6), and the stale step references in `DEVELOPMENT.md` (R-09 residue).
 **Base:** `main` @ `b7286f6`. Branch: `feature/spool-evidence`. Step 5 (`feature/delivery-reporting`) is rebased onto this step afterwards.
 **Owner decisions already made (2026-12-01):** do step 4.1 before step 5; the cross-UID tests become a **mandatory CI job**, which reverses the step 4 decision to run them only in the container script.
@@ -119,3 +119,13 @@ New or changed:
 
 1. **Privatize everything that passes the bounded read, including messages later rejected** (so quarantine holds consumer-owned bytes)? The alternative is privatizing only valid messages, which is slightly cheaper but leaves rejected evidence mutable. The proposal is to privatize everything.
 2. **Add `raw_sha256` to the receipt now (migration 0003)**, or leave the archive name as the only link between a receipt and its bytes? The proposal is the column.
+
+## 13. Implementation notes (2026-12-01)
+
+- **Claim key.** The scheduler's transient-failure counter, the intake skip set and the staging cache are keyed by `claim_base()` (the claim name without `.claim` / `.private`), because a claim changes its name when it is privatized.
+- **Reading a `.private` claim** also removes a leftover `.claim` sibling, so recovery from a crash after the privatize link never leaves two claims for one message. `claims()` lists only the private one.
+- **`stats().claimed`** ignores temporary files in `claim/`; `maintain()` reports `claim_tmp_removed`.
+- **Quarantine** given a `.claim` name moves the private copy when one exists and removes the leftover `.claim`. So callers keep passing the entry they scanned.
+- **The private file keeps the publication mtime** (`futimens` before `fsync`), so queue age, oldest-first order and `Message.published_ns` do not change when a claim is privatized.
+- **Fault points:** `privatize.written`, `privatize.linked`, `privatize.claim_unlinked`, `archive.linked`, `archive.dir_synced`, `archive.claim_unlinked`. `archive.written` is gone (no more data write in `done/`).
+- **Results:** 92 tests on Ubuntu 24.04 (6 skipped there: the cross-UID suite, run separately); `contrib/dev/test-crossuid.sh`: 6/6. With `VULNMON_CROSSUID=1` and no root, the suite errors instead of skipping (checked).

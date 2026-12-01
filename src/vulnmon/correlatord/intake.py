@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from vulnmon import inventoryd, inteld
 from vulnmon.common.contracts import ContractError, canonical
-from vulnmon.common.spool import InvalidMessage, Spool, SpoolFull
+from vulnmon.common.spool import InvalidMessage, Spool, SpoolFull, claim_base
 from .config import INTELLIGENCE, INVENTORY, CoreConfig
 from .persistence.interface import MessageMeta, ReceiptConflict
 
@@ -48,7 +48,7 @@ class Intake:
                         max_quarantine_bytes=c.max_quarantine_bytes)
             for name, c in config.spools.items()}
         self.stage_batch_size = stage_batch_size
-        self.skip = set()          # (spool, claim name) skipped for the rest of this run
+        self.skip = set()          # (spool, claim_base) skipped for the rest of this run
         self._staging = None       # in-memory cache of the inventory message being staged
 
     # -- discovery ---------------------------------------------------------
@@ -63,7 +63,7 @@ class Intake:
 
         def active():
             return [c for c in spool.claims(window + skipped)
-                    if (spool_name, c.name) not in self.skip]
+                    if (spool_name, claim_base(c.name)) not in self.skip]
         claims = active()
         if len(claims) < max(1, window // 2):
             for entry in spool.scan(window - len(claims)):
@@ -79,8 +79,8 @@ class Intake:
             self.spools[spool_name].quarantine(entry, reason, private_sha256)
         except SpoolFull:
             self.store.alert("intake", f"{spool_name}/{entry.name}",
-                             "quarantine full; poison entry left in new/")
-            self.skip.add((spool_name, entry.name))
+                             "quarantine full; poison entry left in claim/")
+            self.skip.add((spool_name, claim_base(entry.name)))
         return {"outcome": "quarantined", "reason": str(reason)}
 
     def _ack(self, spool_name, message):
@@ -95,7 +95,7 @@ class Intake:
         except InvalidMessage as exc:
             return None, None, self._quarantine(spool_name, entry, f"invalid message: {exc}")
         meta = MessageMeta(spool_name, message.message_id, message.kind, message.producer,
-                           message.content_sha256)
+                           message.content_sha256, message.raw_sha256)
         try:
             receipt = self.store.receipt(meta)
         except ReceiptConflict as exc:
@@ -137,7 +137,8 @@ class Intake:
 
     def step_inventory(self, entry):
         cache = self._staging
-        if cache is None or cache.name != entry.name or cache.published_ns != entry.mtime_ns:
+        if cache is None or claim_base(cache.name) != claim_base(entry.name) \
+                or cache.published_ns != entry.mtime_ns:
             self._staging = None
             return self._begin_inventory(entry)
         if cache.staged_through < cache.expected_count:
@@ -169,7 +170,8 @@ class Intake:
             self._ack(INVENTORY, message)
             return {"outcome": state["result"],
                     **{k: v for k, v in state.items() if k not in ("final", "result")}}
-        self._staging = _Staging(entry.name, message.published_ns, message, meta, snapshot,
+        # Keyed by the private name: read() privatized the claim (protocol v2.1).
+        self._staging = _Staging(message.name, message.published_ns, message, meta, snapshot,
                                  state["generation"], state["staged_through"],
                                  state["expected_count"])
         return {"outcome": "staging", "generation": state["generation"],

@@ -68,24 +68,103 @@ class SpoolTests(unittest.TestCase):
         self.assertEqual(claim_stem(claim.name), "msg-1")
         message = self.spool.read(claim, kinds={"inventory.snapshot"}, producers={"fixture"})
         self.assertEqual(message.payload, {"value": 1})
+        # v2.1: the producer's inode is replaced by a consumer-owned private copy.
+        self.assertEqual(self.ls("claim"), [message.name])
+        self.assertTrue(message.name.endswith(".private"))
+        self.assertEqual((self.root / "claim" / message.name).read_bytes(), message.raw)
+        self.assertEqual(message.published_ns, claim.mtime_ns)   # queue age preserved
         self.assertTrue(self.spool.archive(message))
         self.assertEqual((self.ls("claim"), self.ls("done")),
-                         ([], [f"msg-1.{message.content_sha256[:16]}.json"]))
+                         ([], [f"msg-1.{message.raw_sha256[:16]}.json"]))
         self.assertFalse(self.spool.archive(message))   # idempotent
 
     def test_archive_holds_private_bytes_not_producer_inode(self):
+        """Review R-11: a producer's retained descriptor cannot change accepted bytes."""
         self.spool.publish(manifest())
-        claim = self.claim_one()
-        message = self.spool.read(claim)
-        producer_inode = (self.root / "claim" / claim.name).stat().st_ino
-        # The producer mutates its inode (e.g. through a retained descriptor).
-        with open(self.root / "claim" / claim.name, "r+b") as handle:
+        with open(self.root / "new" / "msg-1.json", "r+b") as handle:   # retained by producer
+            claim = self.claim_one()
+            message = self.spool.read(claim)
+            handle.seek(0)
             handle.write(b"XXXX")
-        self.spool.archive(message)
+            handle.flush()
+            self.assertEqual(os.fstat(handle.fileno()).st_nlink, 0)   # no longer reachable
+            producer_inode = os.fstat(handle.fileno()).st_ino
+        # A consumer crash here (after commit, before archive) re-reads the private copy.
+        again = self.spool.read(self.spool.claims()[0])
+        self.assertEqual((again.raw, again.name), (message.raw, message.name))
+        self.spool.archive(again)
         archived = self.root / "done" / self.ls("done")[0]
         self.assertEqual(archived.read_bytes(), message.raw)
         self.assertNotEqual(archived.stat().st_ino, producer_inode)
         self.assertEqual(archived.stat().st_nlink, 1)
+
+    def test_interrupted_privatization_recovers_one_claim(self):
+        for i, point in enumerate(("privatize.written", "privatize.linked",
+                                   "privatize.claim_unlinked")):
+            with self.subTest(point=point):
+                self.spool.publish(manifest(f"priv-{i}"))
+                with self.assertRaises(Crash):
+                    self.faulty(point).read(self.claim_one())
+                (entry,) = self.spool.claims()           # never two claims for one message
+                message = self.spool.read(entry)
+                self.assertEqual(message.message_id, f"priv-{i}")
+                self.assertEqual([n for n in self.ls("claim") if not n.startswith(".")],
+                                 [message.name])
+                self.assertTrue(self.spool.archive(message))
+        self.assertEqual(len(self.ls("done")), 3)
+        # Only the crash before the link can leave a temporary file; maintenance removes it.
+        for name in self.ls("claim"):
+            os.utime(self.root / "claim" / name, (1, 1))
+        self.assertLessEqual(self.spool.maintain()["claim_tmp_removed"], 1)
+        self.assertEqual(self.ls("claim"), [])
+
+    def test_disk_full_while_privatizing_accepts_nothing(self):
+        self.spool.publish(manifest())
+        claim = self.claim_one()
+        with self.assertRaises(OSError) as ctx:
+            self.faulty("privatize.written", OSError(errno.ENOSPC, "No space")).read(claim)
+        self.assertEqual(ctx.exception.errno, errno.ENOSPC)
+        self.assertEqual(self.ls("claim"), [claim.name])   # producer claim kept, no temp left
+        self.assertEqual(self.spool.read(claim).payload, {"value": 1})
+
+    def test_existing_archive_must_hold_the_same_bytes(self):
+        """Review R-10: an existing archive name is not proof of completion."""
+        self.spool.publish(manifest())
+        message = self.spool.read(self.claim_one())
+        bogus = self.root / "done" / f"msg-1.{message.raw_sha256[:16]}.json"
+        bogus.write_bytes(b"other bytes")
+        with self.assertRaises(SpoolConflict):
+            self.spool.archive(message)
+        self.assertEqual(self.ls("claim"), [message.name])
+        bogus.unlink()
+        os.link(self.root / "claim" / message.name, bogus)    # a genuine earlier link
+        self.assertTrue(self.spool.archive(message))
+        self.assertEqual(self.ls("claim"), [])
+
+    def test_archive_syncs_done_before_removing_claim(self):
+        self.spool.publish(manifest())
+        message = self.spool.read(self.claim_one())
+        done_fd = []
+        real_fsync = os.fsync
+
+        def tracking(fd):
+            done_fd.append(os.readlink(f"/proc/self/fd/{fd}"))
+            return real_fsync(fd)
+        os.link(self.root / "claim" / message.name,
+                self.root / "done" / f"msg-1.{message.raw_sha256[:16]}.json")   # crash after link
+        os.fsync = tracking
+        try:
+            self.spool.archive(message)
+        finally:
+            os.fsync = real_fsync
+        synced = [Path(p).name for p in done_fd]
+        self.assertIn("done", synced)
+        self.assertLess(synced.index("done"), synced.index("claim"))
+
+    def test_message_id_with_invalid_prefix_is_valid(self):
+        self.spool.publish(manifest("invalid-x"))
+        message = self.spool.read(self.claim_one())
+        self.assertEqual(message.message_id, "invalid-x")
 
     def test_replacement_after_claim_stays_pending(self):
         """Review R-02: acknowledgement must never consume an unprocessed replacement."""
@@ -131,9 +210,9 @@ class SpoolTests(unittest.TestCase):
         self.spool.publish(manifest())
         message = self.spool.read(self.claim_one())
         with self.assertRaises(OSError):
-            self.faulty("archive.written", OSError(errno.ENOSPC, "No space")).archive(message)
-        self.assertEqual(len(self.ls("claim")), 1)
-        self.assertEqual(self.ls("done"), [])
+            self.faulty("archive.linked", OSError(errno.ENOSPC, "No space")).archive(message)
+        self.assertEqual(self.ls("claim"), [message.name])    # claim kept until done/ is synced
+        self.assertTrue(self.spool.archive(message))
 
     def test_crash_after_link_retry_completes(self):
         for i, point in enumerate(("publish.linked", "publish.dir_synced")):
@@ -158,7 +237,8 @@ class SpoolTests(unittest.TestCase):
         self.assertEqual(self.spool.read(claim).message_id, "msg-1")
 
     def test_interrupted_archive_is_replayable(self):
-        for i, point in enumerate(("archive.written", "archive.linked", "archive.claim_unlinked")):
+        for i, point in enumerate(("archive.linked", "archive.dir_synced",
+                                   "archive.claim_unlinked")):
             with self.subTest(point=point):
                 self.spool.publish(manifest(f"ack-{i}"))
                 message = self.spool.read(self.claim_one())
@@ -218,9 +298,11 @@ class SpoolTests(unittest.TestCase):
             with self.subTest(**{k: sorted(v) for k, v in kw.items()}), \
                     self.assertRaises(InvalidMessage):
                 self.spool.read(claim, **kw)
+        self.spool.publish(manifest("msg-2"))
+        fresh = self.claim_one()   # the owner check applies to the producer's file
         with self.assertRaises(InvalidMessage):
-            Spool(self.root, expected_uids={os.getuid() + 1}).read(claim)
-        Spool(self.root, expected_uids={os.getuid()}).read(claim)
+            Spool(self.root, expected_uids={os.getuid() + 1}).read(fresh)
+        Spool(self.root, expected_uids={os.getuid()}).read(fresh)
 
     def test_quarantine_limits_count_reasons_and_bytes(self):
         for i in range(3):
@@ -248,12 +330,13 @@ class SpoolTests(unittest.TestCase):
         orphan = self.root / "quarantine" / "gone.1.2.reason.json"
         orphan.write_bytes(b"{}")
         os.utime(orphan, (1, 1))
-        abandoned = self.root / "done" / ".m.1.ab.tmp"
-        abandoned.write_bytes(b"partial")
-        os.utime(abandoned, (1, 1))
+        for sub in ("done", "claim"):
+            abandoned = self.root / sub / ".m.1.ab.tmp"
+            abandoned.write_bytes(b"partial")
+            os.utime(abandoned, (1, 1))
         result = self.spool.maintain()
         self.assertEqual(result, {"reasons_added": 1, "orphan_reasons_removed": 1,
-                                  "archive_tmp_removed": 1})
+                                  "archive_tmp_removed": 1, "claim_tmp_removed": 1})
         self.assertEqual(self.ls("quarantine"), [entry, entry + ".reason.json"])
         reason = loads((self.root / "quarantine" / (entry + ".reason.json")).read_bytes())
         self.assertEqual(reason["reason"], "interrupted quarantine")

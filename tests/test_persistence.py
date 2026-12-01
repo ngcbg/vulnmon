@@ -74,7 +74,7 @@ class MigrationTests(unittest.TestCase):
                 load_migrations(self.migrations)
 
     def test_packaged_migrations_load(self):
-        self.assertEqual([v for v, _, _ in load_migrations()], [1, 2])
+        self.assertEqual([v for v, _, _ in load_migrations()], [1, 2, 3])
 
     def test_rebuild_migration_refuses_foreign_key_violations(self):
         Store(self.path, migrations=self.migrations).migrate()
@@ -115,7 +115,7 @@ class MigrationTests(unittest.TestCase):
                     VALUES (1,1,2,'finding.assessed','{}');
                 COMMIT;""")
         store = Store(self.path)
-        self.assertEqual(store.migrate(), {"from": 1, "to": 2})
+        self.assertEqual(store.migrate(), {"from": 1, "to": LATEST})
         self.assertNotIn("jobs", tables(self.path))
         with store.unit() as db:
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])

@@ -202,9 +202,9 @@ class Store:
         seq = self._next_seq(db)
         receipt_id = db.execute(
             """INSERT INTO ingestion_receipts(spool,message_id,kind,producer,content_sha256,
-               input_seq,accepted_at,result,detail) VALUES (?,?,?,?,?,?,?,?,?)""",
+               raw_sha256,input_seq,accepted_at,result,detail) VALUES (?,?,?,?,?,?,?,?,?,?)""",
             (meta.spool, meta.message_id, meta.kind, meta.producer, meta.content_sha256,
-             seq, self._now(), result, canonical(detail))).lastrowid
+             meta.raw_sha256, seq, self._now(), result, canonical(detail))).lastrowid
         return receipt_id, seq
 
     def _alert(self, db, category, subject, reason):

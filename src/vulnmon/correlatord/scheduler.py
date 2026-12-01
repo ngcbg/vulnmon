@@ -14,6 +14,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 import time
 
+from vulnmon.common.spool import claim_base
 from .config import INTELLIGENCE, INVENTORY
 from .persistence.sqlite import CLASSES, LockTimeout, parse_iso
 
@@ -132,7 +133,7 @@ class Runner:
         except LockTimeout:
             raise
         except Exception as exc:  # transient: entry stays in new/
-            key = (spool, entry.name)
+            key = (spool, claim_base(entry.name))   # stable across privatization
             self.failures[key] += 1
             summary["errors"].append(f"{spool}/{entry.name}: {exc!r}")
             if self.failures[key] >= TRANSIENT_LIMIT:
