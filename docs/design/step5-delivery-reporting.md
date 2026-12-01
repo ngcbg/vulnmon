@@ -156,7 +156,7 @@ A **bulk** scheduler step, run when the state changed since the last report and 
 
 Within urgent, the order is: receipts, then exports, then urgent correlation jobs, then intelligence intake. The receipt-timeout and acknowledgement checks are one cheap lock unit per run, not a step class. The fairness rules from step 3 are unchanged.
 
-## 10. Migration 0003
+## 10. Migration 0004 (0003 is taken by step 4.1)
 
 - `metadata.instance_id`.
 - `deliveries(id, outbox_id, channel, class, status, deliver_by, next_attempt_at, attempts, created_at, updated_at)`, unique `(outbox_id, channel)`; status in `pending, in_flight, retry, delivered, acknowledged, failed`.
@@ -195,7 +195,7 @@ Within urgent, the order is: receipts, then exports, then urgent correlation job
 | Q2 | Retrying ambiguous outcomes, with a possible duplicate page, is an accepted risk at this stage. |
 | Q3 | The page also carries versions (installed and known fixed versions), alongside the proposed fields. |
 | Q4 | Report export reads without the writer lock. |
-| Q5 | To confirm: `init`, `run` and `enqueue-reconcile` move to `vulnmon-core`. |
+| Q5 | Agreed: `init`, `run` and `enqueue-reconcile` move to `vulnmon-core`. |
 | Q6 | Defaults accepted. |
 
 In step 5 the digest channel is delivered like any other route (normal class, one envelope per event). Batching events into a periodic digest message is a notify-side concern for stage 3.
@@ -211,7 +211,7 @@ In step 5 the digest channel is delivered like any other route (normal class, on
 
 ## 14. Implementation order (one PR, several commits)
 
-1. Migration 0003, routing in `commit_job_batch`, config parsing.
+1. Migration 0004, routing in `commit_job_batch`, config parsing.
 2. Delivery contract, export step and recovery.
 3. `notifyd`: journal, `FakeProvider`, `vulnmon-notify run`.
 4. Receipt intake, retry, timeout and alerts.
