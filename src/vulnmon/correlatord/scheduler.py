@@ -15,10 +15,11 @@ from dataclasses import dataclass, field
 import time
 
 from vulnmon.common.spool import claim_base
-from .config import INTELLIGENCE, INVENTORY
+from .config import INTELLIGENCE, INVENTORY, RECEIPTS
 from .persistence.sqlite import CLASSES, LockTimeout, parse_iso
 
 TRANSIENT_LIMIT = 3
+REPORT_CHECK_SECONDS = 5.0   # how often a run re-checks whether a report is due
 
 
 @dataclass
@@ -67,6 +68,8 @@ class Runner:
         self.monotonic = monotonic
         self.state = Fairness()
         self.failures = Counter()
+        self._report = (None, None)   # (checked at monotonic, (due, age))
+        self.reports_disabled = False
         self.trace = []   # (class, action kind) per executed step, for tests and debugging
 
     def candidates(self):
@@ -87,16 +90,38 @@ class Runner:
                 return None
             return now - item.mtime_ns / 1e9, ("intake", spool, item)
 
-        # Urgent: urgent jobs before intelligence intake; the class age is the oldest.
-        urgent = [c for c in (job("urgent"), entry(INTELLIGENCE)) if c is not None]
+        deliveries = self.store.pending_deliveries(now) if self.config.delivery else {}
+
+        def export(cls):
+            info = deliveries.get(cls)
+            if info is None:
+                return None
+            return max(0.0, now - parse_iso(info["due_at"])), ("export", info["delivery"])
+
+        # Urgent order (step 5 §9): receipts, exports, urgent jobs, intelligence intake.
+        # The class age is the oldest of them.
+        urgent = [c for c in (entry(RECEIPTS), export("urgent"), job("urgent"),
+                              entry(INTELLIGENCE)) if c is not None]
         if urgent:
             found["urgent"] = (max(age for age, _ in urgent), urgent[0][1])
-        if (normal := job("normal")) is not None:
-            found["normal"] = normal
-        bulk = [c for c in (entry(INVENTORY), job("bulk")) if c is not None]
+        normal = [c for c in (export("normal"), job("normal")) if c is not None]
+        if normal:
+            found["normal"] = (max(age for age, _ in normal), normal[0][1])
+        bulk = [c for c in (entry(INVENTORY), job("bulk"), self.report_candidate())
+                if c is not None]
         if bulk:
             found["bulk"] = max(bulk, key=lambda c: c[0])  # oldest first
         return found, now
+
+    def report_candidate(self):
+        if self.config.reports is None or self.reports_disabled:
+            return None
+        checked, result = self._report
+        if checked is None or self.monotonic() - checked >= REPORT_CHECK_SECONDS:
+            result = self.store.report_due(self.config.reports)
+            self._report = (self.monotonic(), result)
+        due, age = result
+        return (age, ("report",)) if due else None
 
     def waits(self, found, now):
         """Wait = time since the oldest item arrived or the class was last served."""
@@ -111,6 +136,31 @@ class Runner:
         return result
 
     def execute(self, action, summary):
+        if action[0] == "export":
+            try:
+                step = self.core.export_step(action[1])
+            except LockTimeout:
+                raise
+            except Exception as exc:  # e.g. an envelope that fails its contract
+                summary["errors"].append(f"export delivery {action[1]}: {exc!r}")
+                self.store.export_failed(action[1], repr(exc))
+                return
+            for key in ("exported", "export_failed"):
+                summary[key] += step.get(key, 0)
+            return
+        if action[0] == "report":
+            try:
+                result = self.core.report_step()
+            except LockTimeout:
+                raise
+            except Exception as exc:  # report I/O must never stop urgent work
+                self.reports_disabled = True
+                summary["errors"].append(f"report: {exc!r}")
+                self.store.alert("report", "reports", f"report export failed: {exc!r}")
+                return
+            self._report = (None, None)
+            summary["reports"].append(result["name"])
+            return
         if action[0] == "job":
             job_id = action[1]
             try:
@@ -128,6 +178,8 @@ class Runner:
         try:
             if spool == INTELLIGENCE:
                 outcome = self.intake.step_intelligence(entry)
+            elif spool == RECEIPTS:
+                outcome = self.intake.step_receipt(entry)
             else:
                 outcome = self.intake.step_inventory(entry)
         except LockTimeout:
@@ -151,10 +203,13 @@ class Runner:
         deadline = self.monotonic() + budget
         summary = {"steps": Counter(), "evaluated": 0, "written": 0, "stale_items": 0,
                    "stale_batches": 0, "intake": Counter(), "errors": [],
+                   "exported": 0, "export_failed": 0, "reports": [],
                    "config_sha256": self.config.sha256}
         stop = "idle"
         steps = 0
         try:
+            # Receipt timeouts and overdue acknowledgements: one cheap unit per run.
+            summary["delivery_sweep"] = self.core.delivery_sweep()
             while True:
                 if max_steps is not None and steps >= max_steps:
                     stop = "max_steps"

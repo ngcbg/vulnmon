@@ -7,14 +7,19 @@ versioned policy configuration later.
 from dataclasses import dataclass, field
 import hashlib
 from pathlib import Path
+import re
 import tomllib
 
 from vulnmon.common.spool import (
     DEFAULT_MAX_MESSAGE_BYTES, DEFAULT_MAX_QUARANTINE_BYTES, DEFAULT_MAX_QUARANTINE_FILES,
 )
 
-INTELLIGENCE, INVENTORY = "intelligence", "inventory"
-SPOOL_KINDS = {INTELLIGENCE: "advisory.revision", INVENTORY: "inventory.snapshot"}
+INTELLIGENCE, INVENTORY, RECEIPTS = "intelligence", "inventory", "receipts"
+# Spools the core CONSUMES. The delivery spool, which the core produces, is [delivery].
+SPOOL_KINDS = {INTELLIGENCE: "advisory.revision", INVENTORY: "inventory.snapshot",
+               RECEIPTS: "delivery.receipt"}
+PRIORITIES = ("P0", "P1")
+CHANNEL = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 
 
 class ConfigError(ValueError):
@@ -48,12 +53,42 @@ class SchedulerConfig:
 
 
 @dataclass(frozen=True)
+class DeliveryConfig:
+    """Step 5 design note §4: trusted routing and retry rules (core -> notify)."""
+    path: Path
+    routes: dict                       # priority -> tuple of channels
+    retry_seconds: tuple = (60, 300, 900)
+    max_attempts: int = 4
+    receipt_timeout_seconds: float = 300.0
+    ack_timeout_seconds: float = 900.0
+    deliver_within_seconds: tuple = (("urgent", 600.0), ("normal", 86400.0))
+
+    def route(self, priority):
+        """[(channel, class, deliver_within_seconds)] for a priority; [] = report-only."""
+        cls = "urgent" if priority == "P0" else "normal"
+        within = dict(self.deliver_within_seconds)[cls]
+        return [(channel, cls, within) for channel in self.routes.get(priority, ())]
+
+
+@dataclass(frozen=True)
+class ReportConfig:
+    """Step 5 design note §8: sanitized snapshots for vulnctl and the watchdog."""
+    path: Path
+    interval_seconds: float = 60.0
+    max_age_seconds: float = 900.0
+    keep: int = 24
+    max_findings: int = 50_000
+
+
+@dataclass(frozen=True)
 class CoreConfig:
     spools: dict = field(default_factory=dict)
     urgent_sources: frozenset = frozenset()
     crown_jewels: frozenset = frozenset()   # {(ecosystem, package)}
     scheduler: SchedulerConfig = SchedulerConfig()
     sha256: str = ""
+    delivery: DeliveryConfig | None = None
+    reports: ReportConfig | None = None
 
 
 def _keys(table, where, required=(), optional=()):
@@ -84,7 +119,7 @@ def _seconds(value, where, low, high):
 
 
 def parse(data, base=Path("."), sha256=""):
-    _keys(data, "config", (), ("spools", "urgency", "scheduler"))
+    _keys(data, "config", (), ("spools", "urgency", "scheduler", "delivery", "reports"))
     spools = {}
     spool_tables = data.get("spools", {})
     _keys(spool_tables, "spools", (), tuple(SPOOL_KINDS))
@@ -138,7 +173,56 @@ def parse(data, base=Path("."), sha256=""):
         max_wait_bulk=_seconds(waits.get("bulk", defaults.max_wait_bulk),
                                "scheduler.max_wait_seconds.bulk", 1, 7 * 86400))
     return CoreConfig(spools, _strings(urgency.get("urgent_sources", []), "urgency.urgent_sources"),
-                      frozenset(jewels), scheduler, sha256)
+                      frozenset(jewels), scheduler, sha256,
+                      _delivery(data["delivery"], base) if "delivery" in data else None,
+                      _reports(data["reports"], base) if "reports" in data else None)
+
+
+def _path(value, where, base):
+    if not isinstance(value, str) or not value:
+        raise ConfigError(f"{where} must be a non-empty string")
+    return (base / value).resolve()
+
+
+def _delivery(table, base):
+    _keys(table, "delivery", ("path", "routes"),
+          ("retry_seconds", "max_attempts", "receipt_timeout_seconds", "ack_timeout_seconds",
+           "deliver_within_seconds"))
+    routes = table["routes"]
+    _keys(routes, "delivery.routes", (), PRIORITIES)
+    parsed = {}
+    for priority, channels in routes.items():
+        channels = _strings(channels, f"delivery.routes.{priority}")
+        if not channels or not all(CHANNEL.fullmatch(c) for c in channels):
+            raise ConfigError(f"delivery.routes.{priority}: channels must match {CHANNEL.pattern}")
+        parsed[priority] = tuple(sorted(channels))
+    retry = table.get("retry_seconds", [60, 300, 900])
+    if not isinstance(retry, list) or not retry:
+        raise ConfigError("delivery.retry_seconds must be a non-empty list")
+    retry = tuple(_seconds(v, "delivery.retry_seconds[]", 1, 86400) for v in retry)
+    within = table.get("deliver_within_seconds", {})
+    _keys(within, "delivery.deliver_within_seconds", (), ("urgent", "normal"))
+    defaults = dict(DeliveryConfig.deliver_within_seconds)
+    return DeliveryConfig(
+        _path(table["path"], "delivery.path", base), parsed, retry,
+        _int(table.get("max_attempts", 4), "delivery.max_attempts", 1, 100),
+        _seconds(table.get("receipt_timeout_seconds", 300), "delivery.receipt_timeout_seconds",
+                 10, 86400),
+        _seconds(table.get("ack_timeout_seconds", 900), "delivery.ack_timeout_seconds", 10, 86400),
+        tuple((cls, _seconds(within.get(cls, defaults[cls]),
+                             f"delivery.deliver_within_seconds.{cls}", 10, 7 * 86400))
+              for cls in ("urgent", "normal")))
+
+
+def _reports(table, base):
+    _keys(table, "reports", ("path",),
+          ("interval_seconds", "max_age_seconds", "keep", "max_findings"))
+    return ReportConfig(
+        _path(table["path"], "reports.path", base),
+        _seconds(table.get("interval_seconds", 60), "reports.interval_seconds", 1, 86400),
+        _seconds(table.get("max_age_seconds", 900), "reports.max_age_seconds", 10, 7 * 86400),
+        _int(table.get("keep", 24), "reports.keep", 1, 10_000),
+        _int(table.get("max_findings", 50_000), "reports.max_findings", 1, 10_000_000))
 
 
 def load(path):

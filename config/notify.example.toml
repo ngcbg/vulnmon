@@ -1,0 +1,27 @@
+# Notify worker configuration (docs/design/step5-delivery-reporting.md §6).
+# Deployment: root-owned, read-only for the notify UID. Relative paths resolve
+# against this file's directory. Unknown keys are errors. The notify UID never
+# has access to the core database.
+
+[delivery]                        # consumed: core -> notify
+path = "/var/spool/vulnmon/delivery"
+producers = ["core"]
+# owner_uids = [1234]             # optional: accept only envelopes owned by the core UID
+
+[receipts]                        # published: notify -> core
+path = "/var/spool/vulnmon/receipts"
+
+[journal]                         # private attempt journal (notify UID only)
+path = "/var/lib/vulnmon/notify/journal.db"
+
+# Step 5 ships only the fake provider. Real paging providers: architecture stage 3.
+[channels.page]
+provider = "fake"
+timeout_seconds = 10
+# fixture = "fake-page.json"      # {"send": ["failed", "delivered"], "ack_after_polls": 2}
+
+[channels.digest]
+provider = "fake"
+
+[worker]
+budget_seconds = 50

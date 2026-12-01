@@ -74,7 +74,7 @@ class MigrationTests(unittest.TestCase):
                 load_migrations(self.migrations)
 
     def test_packaged_migrations_load(self):
-        self.assertEqual([v for v, _, _ in load_migrations()], [1, 2, 3])
+        self.assertEqual([v for v, _, _ in load_migrations()], [1, 2, 3, 4])
 
     def test_rebuild_migration_refuses_foreign_key_violations(self):
         Store(self.path, migrations=self.migrations).migrate()

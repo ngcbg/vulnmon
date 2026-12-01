@@ -15,6 +15,10 @@ producers = ["parse-ubuntu", "vulnctl-dev"]
 path = "/var/spool/vulnmon/inventory"
 producers = ["inventory-ref", "vulnctl-dev"]
 
+[spools.receipts]                 # notify -> core (delivery receipts; urgent work)
+path = "/var/spool/vulnmon/receipts"
+producers = ["notify"]
+
 [urgency]
 # Only these trusted settings make work urgent; manifest content never does.
 urgent_sources = ["ubuntu-fixture"]
@@ -28,3 +32,21 @@ budget_seconds = 50       # per invocation; runs on a 1-minute timer
 urgent_ratio = 8          # after 8 urgent steps in a row, serve one lower step
 normal_ratio = 4          # after 4 normal steps in a row, serve one bulk step
 max_wait_seconds = { normal = 300, bulk = 1800 }
+
+# Step 5 (docs/design/step5-delivery-reporting.md). Optional: without [delivery]
+# events are report-only; without [reports] no snapshots are exported.
+[delivery]
+path = "/var/spool/vulnmon/delivery"        # core -> notify; the core is the producer
+routes = { P0 = ["page"], P1 = ["digest"] } # lower priorities: report only
+retry_seconds = [60, 300, 900]              # backoff after failed / ambiguous / expired
+max_attempts = 4                            # then 'failed' with a delivery alert
+receipt_timeout_seconds = 300               # no receipt -> attempt 'expired', retried
+ack_timeout_seconds = 900                   # urgent: delivered but unacknowledged -> alert
+deliver_within_seconds = { urgent = 600, normal = 86400 }   # deliver_by; late -> alert
+
+[reports]
+path = "/var/lib/vulnmon/reports"           # sanitized snapshots; vulnctl reads latest.json
+interval_seconds = 60                       # at most this often when state changed
+max_age_seconds = 900                       # always refresh after this
+keep = 24
+max_findings = 50000                        # larger: report says findings_truncated

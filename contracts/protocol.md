@@ -32,6 +32,17 @@ Each spool carries **one direction between one producer identity and one consume
 
 Verified under Ubuntu 24.04 defaults (`protected_hardlinks=1`, `protected_regular=1`) by `contrib/dev/test-crossuid.sh`.
 
+## Spools in use
+
+| Spool | Producer → consumer | Kind | Payload contract |
+|---|---|---|---|
+| `inventory` | inventory intake → core | `inventory.snapshot` | [inventory.schema.json](inventory.schema.json) |
+| `intelligence` | parser → core | `advisory.revision` | [advisory.schema.json](advisory.schema.json) |
+| `delivery` | core → notify | `delivery.request` (`message_id` = `attempt_id`) | [delivery.schema.json](delivery.schema.json) |
+| `receipts` | notify → core | `delivery.receipt` (`message_id` = `<attempt_id>.<outcome>`) | [receipt.schema.json](receipt.schema.json) |
+
+Every spool uses the same publication and consumption protocol below; the core is the producer of `delivery` and the consumer of the other three.
+
 ## Manifest envelope
 
 One JSON object per file, named `<message_id>.json`, with the shape given in [manifest.schema.json](manifest.schema.json):

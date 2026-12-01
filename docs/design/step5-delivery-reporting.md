@@ -1,6 +1,6 @@
 # Step 5 design note: delivery, receipts and report snapshots
 
-**Status:** owner answered §13 on 2026-12-01 (see §13). Implementation waits for step 4.1 (review 02: R-10, R-11, R-17); this branch is rebased onto it afterwards.
+**Status:** owner answered §13 on 2026-12-01 and approved implementation after step 4.1 merged (PR #8). Implemented on `feature/delivery-reporting`; §15 lists the implementation notes and deviations.
 **Implements:** ARCHITECTURE.md v0.3 §8.1, §8.2 (snapshot reads), §9.4, and §9.5 for the delivery and receipt classes. It closes the rest of review item R-05.
 **Base:** `main` @ `b7286f6` (steps 0–4 merged). Branch: `feature/delivery-reporting`.
 
@@ -217,3 +217,16 @@ In step 5 the digest channel is delivered like any other route (normal class, on
 4. Receipt intake, retry, timeout and alerts.
 5. Report export, and `vulnctl` reading snapshots only.
 6. Crash, cross-UID and end-to-end tests; docs (`protocol.md`, `DEVELOPMENT.md`, `README.md`).
+
+## 15. Implementation notes and deviations (2026-12-01)
+
+- **Delivery state `accepted`.** The §7.1 table mapped provider acceptance to `delivered`. The implementation keeps `accepted` as its own delivery and attempt state, because acceptance and observed delivery are separate facts (architecture §8.1). The acknowledgement timer starts at the first of the two (`succeeded_at`).
+- **A late success counts.** A `delivered` or `acknowledged` receipt for an attempt that already expired or failed still moves the *delivery* forward (and is recorded). A failure never moves a successful attempt back.
+- **Configuration:** the delivery spool is `[delivery].path`, not a `[spools.*]` name, because `[spools.*]` lists the spools the core consumes. The receipt spool is `[spools.receipts]` (producer `notify`). New: `deliver_within_seconds` (default urgent 600 s, normal 86,400 s) sets `deliver_by`; when it passes without provider acceptance the sweep raises one alert.
+- **Envelope subject:** `package` is the binary package name (`component.name`); `fixed_versions` are the distinct fixed versions of the advisory revisions used for the decision. These fields are added to the outbox payload of new events at commit; events from before migration 0004 lack them and are never routed.
+- **Rejected receipts** (unknown attempt, event or channel mismatch) are quarantined with an `intake` alert, like every rejected spool message, not a `delivery` alert.
+- **Notify:** one run at a time (non-blocking lock next to the journal; a second run ends as `busy`). `vulnmon-notify` exits with status 2 when a run reports errors (review 02 §6); `vulnmon-core` is unchanged for now.
+- **CLI:** `vulnmon-core init` migrates only; `--create-spools` creates spools and the report directory for single-UID development. In a two-UID deployment the producer owns `tmp/`, so the core must not create the layout. New: `vulnmon-core report` exports a snapshot immediately.
+- **Report scheduling:** the report step is bulk work and competes under the normal fairness rules, so a report can be taken while other work is still pending; the next one follows when the state changed and the interval passed. "State changed" is a cheap token over sequence numbers and `updated_at` maxima (`Store._state_token`). The `reports` table stores the file name, not a path.
+- **Known gap (R-12):** within the urgent class the order is receipts, exports, urgent jobs, intelligence intake. A long stream of receipts or exports can therefore delay intelligence intake within an urgent streak; the intra-class allocation of R-12 is still open (before live feeds).
+- **Tests:** `tests/test_delivery.py` (routing, atomicity, envelope content, export crashes, priority, notify crash handling, forged/duplicate/out-of-order receipts, retry/backoff/failure, ambiguous retry with the same `event_id`, receipt and acknowledgement timeouts, reports, strict config) and `tests/test_delivery_crash.py` (real `SIGKILL` at 5 export and 5 notify points). The CI smoke test now runs the whole path: ingest → core → fake page → receipt → `vulnctl deliveries` showing `delivered`.

@@ -5,7 +5,7 @@ import os
 import sqlite3
 import sys
 
-from vulnmon.common.spool import SpoolError
+from vulnmon.common.spool import Spool, SpoolError
 from . import config as core_config
 from .intake import Intake
 from .persistence.sqlite import Store
@@ -25,12 +25,17 @@ def main(argv=None):
     parser.add_argument("--db", required=True, help="core state database")
     parser.add_argument("--config", required=True, help="trusted core.toml")
     sub = parser.add_subparsers(dest="command", required=True)
+    init = sub.add_parser("init", help="migrate the database")
+    init.add_argument("--create-spools", action="store_true",
+                      help="development only (single UID): also create the spools and the "
+                           "report directory; deployment sets their owners per protocol.md")
     run = sub.add_parser("run", help="one bounded, priority-aware scheduler invocation")
     run.add_argument("--budget-seconds", type=float)
     run.add_argument("--max-steps", type=int)
     sub.add_parser("enqueue-reconcile", help="queue the daily full reconciliation")
     sub.add_parser("maintain", help="daily spool maintenance: interrupted quarantines, "
                                     "orphan reason records, abandoned archive files")
+    sub.add_parser("report", help="export a report snapshot now")
     args = parser.parse_args(argv)
     os.umask(0o077)
     try:
@@ -41,7 +46,23 @@ def main(argv=None):
 
 
 def dispatch(args):
-    _, store, _, runner = build(args.db, args.config)
+    if args.command == "init":
+        config = core_config.load(args.config)
+        result = Store(args.db).migrate()
+        if args.create_spools:
+            for spool_config in config.spools.values():
+                Spool(spool_config.path).ensure()
+            if config.delivery is not None:
+                Spool(config.delivery.path).ensure()
+            if config.reports is not None:
+                config.reports.path.mkdir(mode=0o750, parents=True, exist_ok=True)
+            result["spools"] = sorted(config.spools) + (["delivery"] if config.delivery else [])
+        return result
+    config, store, core, runner = build(args.db, args.config)
+    if args.command == "report":
+        if config.reports is None:
+            raise ValueError("no [reports] in config")
+        return core.report_step()
     if args.command == "enqueue-reconcile":
         return store.enqueue_reconcile()
     if args.command == "maintain":

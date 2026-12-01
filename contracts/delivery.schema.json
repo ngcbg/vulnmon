@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Delivery request payload v1 (kind delivery.request)",
+  "description": "Carried as the payload of a spool manifest from core to notify (message_id = attempt_id). Minimum necessary content; summary is rendered by the core from a fixed template. Validated by vulnmon.common.delivery.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["event_id", "attempt_id", "attempt_no", "channel", "class", "priority", "deliver_by", "subject", "summary", "report_ref"],
+  "properties": {
+    "event_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", "description": "<instance_id>.evt<outbox id>; provider idempotency key"},
+    "attempt_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", "description": "<event_id>.<channel>.<attempt_no>"},
+    "attempt_no": {"type": "integer", "minimum": 1, "maximum": 1000},
+    "channel": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,31}$"},
+    "class": {"enum": ["urgent", "normal"]},
+    "priority": {"enum": ["P0", "P1"]},
+    "deliver_by": {"type": "string", "format": "date-time"},
+    "subject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["vulnerability_id", "asset_id", "package", "installed_version", "fixed_versions", "applicability"],
+      "properties": {
+        "vulnerability_id": {"type": "string", "minLength": 1, "maxLength": 512},
+        "asset_id": {"type": "string", "minLength": 1, "maxLength": 512},
+        "package": {"type": "string", "minLength": 1, "maxLength": 512},
+        "installed_version": {"type": "string", "minLength": 1, "maxLength": 512},
+        "fixed_versions": {"type": "array", "maxItems": 16, "items": {"type": "string", "minLength": 1, "maxLength": 512}},
+        "applicability": {"enum": ["unknown", "affected", "not_affected", "fixed"]}
+      }
+    },
+    "summary": {"type": "string", "minLength": 1, "maxLength": 512},
+    "report_ref": {"type": "integer", "minimum": 1, "description": "Finding ID in report snapshots"}
+  }
+}

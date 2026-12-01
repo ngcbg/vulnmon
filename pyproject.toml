@@ -12,6 +12,7 @@ dependencies = []
 [project.scripts]
 vulnctl = "vulnmon.cli:main"
 vulnmon-core = "vulnmon.correlatord.cli:main"
+vulnmon-notify = "vulnmon.notifyd.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
