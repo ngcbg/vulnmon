@@ -1,6 +1,6 @@
 # Step 6 design note: contracts v2, coverage partitions, evidence selection and matching
 
-**Status:** draft for owner review (2026-12-01). No code yet.
+**Status:** owner answered §14 on 2026-12-01: Q1, Q2, Q3, Q5 and Q6 agreed as proposed; **Q4 (what counts as critical for R-15) is open** until the owner has consulted colleagues. Q4 blocks only PR 6b's R-15 part. PR 6a is being implemented on `feature/contracts-v2`.
 **Implements:** ARCHITECTURE.md v0.3 §5.1 (inventory contract, coverage per capability), §7.1 (provenance-aware applicability), §7.2 (fix availability as its own dimension), §7.3 (conservative use of partial evidence). Review 02 items: R-06, R-07, R-14, R-15.
 **Base:** `main` @ `b1c1612` (steps 0–5 merged). Branch: `feature/contracts-v2`.
 
@@ -214,7 +214,18 @@ A source not listed here is never authoritative: its entries are `unresolved` at
 - Real source adapters (USN/OSV/KEV), fetch and parse identities: architecture stage 3.
 - Scheduler fairness items R-12 and R-13 (before live feeds) and spool accounting R-16 (before deployment).
 
-## 14. Open questions for the owner
+## 14. Owner answers (2026-12-01)
+
+| # | Answer |
+|---|---|
+| Q1 | Three PRs: 6a, 6b, 6c. |
+| Q2 | Agreed: partial evidence only raises severity, never resolves; absence in partial data proves nothing. |
+| Q3 | Agreed: out-of-scope-only evidence creates no finding (exclusion record); an existing finding becomes `unknown` "review", never `not_affected`. |
+| Q4 | **Open.** The owner will consult colleagues about the critical set (crown jewel **or** `edge`, or crown jewels only) and the 500 cap. |
+| Q5 | Agreed: v1 input rejected; stored v1 evidence read through an upgrade function, never rewritten. |
+| Q6 | Agreed: 2 s evaluation budget, at most 16 errors per capability, the five capabilities of §4. |
+
+### Original questions
 
 1. **Three PRs (6a, 6b, 6c) from this one note**, each green on its own, instead of one large PR? The proposal is three.
 2. **Partial evidence rule (R-06):** a partial generation can only raise severity (`affected` > `unknown` > `fixed` > `not_affected`), never resolve a finding, and absence in partial data proves nothing. Agree?
